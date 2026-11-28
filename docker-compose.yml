@@ -1,0 +1,19 @@
+# Local all-in-one: Obscura app+relay+push + coturn TURN.
+# TURN needs a public IP; for a real host set TURN_URL to your server's IP.
+services:
+  app:
+    build: .
+    ports:
+      - "8080:8080"
+    environment:
+      - PORT=8080
+      - VAPID_PUBLIC=BIew6rXL4RT0Es2ew6FVOqMjrZ5x9Jr4ug1Gj-m8dOKVcbPQohb83ZJqZn0m_9yVRixy-Q4b_62KP7b-8eAXpIo
+      - VAPID_PRIVATE=T7o4_LokpM4hLP1w8l43uvfRkPad14swIQaWtvtpMxY
+      - TURN_URL=turn:YOUR_PUBLIC_IP:3478
+      - TURN_USER=obscura
+      - TURN_PASS=CHANGE_ME_STRONG_PASSWORD
+  turn:
+    image: coturn/coturn
+    network_mode: host
+    volumes:
+      - ./turnserver.conf:/etc/coturn/turnserver.conf
