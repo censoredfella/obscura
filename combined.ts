@@ -1,16 +1,13 @@
-// Combined server: serves the PWA (web/) AND the zero-knowledge relay on ONE
-// port, plus the weekly Web-Push worker (reminder before the 7-day wipe).
-// Run: npx tsx src/server/combined.ts
+// Combined server: embedded PWA + zero-knowledge relay + push worker.
+// Serves the app from WEBFILES (no web/ folder needed on the host).
 import { createServer } from "node:http";
-import { readFile } from "node:fs/promises";
-import { join, extname, normalize } from "node:path";
+import { extname } from "node:path";
 import webpush from "web-push";
 import { createRelayHandler } from "./relay.js";
+import { WEBFILES } from "./webfiles.js";
 
-const ROOT = join(process.cwd(), "web");
 const PORT = Number(process.env.PORT || 8080);
 
-// VAPID (generated once; keep private). Public key is embedded in web/app.js.
 const VAPID = {
   subject: "mailto:admin@obscura.local",
   publicKey: process.env.VAPID_PUBLIC || "BIew6rXL4RT0Es2ew6FVOqMjrZ5x9Jr4ug1Gj-m8dOKVcbPQohb83ZJqZn0m_9yVRixy-Q4b_62KP7b-8eAXpIo",
@@ -36,44 +33,25 @@ const RELAY_PATHS = ["/register", "/send", "/fetch", "/pubkey", "/blob", "/signa
 const server = createServer(async (req, res) => {
   const url = new URL(req.url ?? "/", "http://localhost");
   const path = url.pathname;
-  if (RELAY_PATHS.includes(path)) {
-    return relay.handler(req, res);
-  }
-  try {
-    const rel = path === "/" ? "/index.html" : path;
-    const file = normalize(join(ROOT, rel));
-    if (!file.startsWith(ROOT)) {
-      res.writeHead(403);
-      return res.end("forbidden");
-    }
-    const data = await readFile(file);
-    res.writeHead(200, { "content-type": MIME[extname(file)] ?? "application/octet-stream" });
-    res.end(data);
-  } catch {
-    res.writeHead(404);
-    res.end("not found");
-  }
+  if (RELAY_PATHS.includes(path)) return relay.handler(req, res);
+  let key = path === "/" ? "index.html" : path.replace(/^\//, "");
+  const b64 = WEBFILES[key];
+  if (!b64) { res.writeHead(404); return res.end("not found"); }
+  const buf = Buffer.from(b64, "base64");
+  res.writeHead(200, { "content-type": MIME[extname(key)] ?? "application/octet-stream" });
+  res.end(buf);
 });
 
-// Weekly Web-Push worker: remind users who have not opened the app for ~5 days
-// (the app wipes itself at 7 days). Content-free; no email/number involved.
 const DAY = 24 * 3600_000;
 async function pushDue() {
   const now = Date.now();
-  for (const [uid, rec] of relay.store.push) {
-    const inactive = now - rec.lastSeen;
-    if (inactive >= 5 * DAY && now - rec.lastNotified >= 6 * DAY) {
-      try {
-        await webpush.sendNotification(rec.subscription, JSON.stringify({ type: "reminder" }));
-        rec.lastNotified = now;
-      } catch {
-        /* expired/invalid subscription: leave it; the user re-subscribes on open */
-      }
+  for (const [, rec] of relay.store.push) {
+    if (now - rec.lastSeen >= 5 * DAY && now - rec.lastNotified >= 6 * DAY) {
+      try { await webpush.sendNotification(rec.subscription, JSON.stringify({ type: "reminder" })); rec.lastNotified = now; } catch {}
     }
-    void uid;
   }
 }
 setInterval(pushDue, 6 * 3600_000).unref?.();
 setTimeout(pushDue, 5000).unref?.();
 
-server.listen(PORT, () => console.log(`Obscura combined (app + relay + push) on http://localhost:${PORT}`));
+server.listen(PORT, () => console.log(`Obscura combined (embedded app + relay + push) on http://localhost:${PORT}`));
