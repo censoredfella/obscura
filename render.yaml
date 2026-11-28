@@ -1,20 +1,12 @@
-# Render.com — one-click web service (app + relay + push).
-# Push the repo to GitHub, then New -> Blueprint -> pick this repo.
 services:
   - type: web
     name: obscura
     runtime: node
     plan: free
     buildCommand: npm install
-    startCommand: npx tsx src/server/combined.ts
+    startCommand: npx tsx combined.ts
     envVars:
       - key: VAPID_PUBLIC
         value: BIew6rXL4RT0Es2ew6FVOqMjrZ5x9Jr4ug1Gj-m8dOKVcbPQohb83ZJqZn0m_9yVRixy-Q4b_62KP7b-8eAXpIo
       - key: VAPID_PRIVATE
         value: T7o4_LokpM4hLP1w8l43uvfRkPad14swIQaWtvtpMxY
-      - key: TURN_URL
-        sync: false
-      - key: TURN_USER
-        sync: false
-      - key: TURN_PASS
-        sync: false
