@@ -118,6 +118,40 @@ test("/turn levert een bruikbare ijs-configuratie", async (t) => {
   assert.ok(typeof turn.credential === "string");
 });
 
+test("/signal neemt een data-string aan en levert hem eenmalig", async (t) => {
+  const r = await start();
+  t.after(() => r.close());
+  await register(r.base, "alice1", KEY_A);
+  await register(r.base, "bobby1", KEY_B);
+
+  // Losse velden (zoals de oude client stuurde) horen te falen: de relay bewaart
+  // alleen `data`, anders komt er nooit een aanbod aan.
+  const los = await fetch(`${r.base}/signal`, {
+    method: "POST",
+    headers: head(KEY_A),
+    body: JSON.stringify({ to: "bobby1", from: "alice1", payload: { t: "offer" }, sig: "x" }),
+  });
+  assert.equal(los.status, 400);
+
+  const data = JSON.stringify({ from: "alice1", payload: { t: "offer", sdp: "v=0" }, sig: "x" });
+  const ok = await fetch(`${r.base}/signal`, {
+    method: "POST",
+    headers: head(KEY_A),
+    body: JSON.stringify({ to: "bobby1", data }),
+  });
+  assert.equal(ok.status, 200);
+
+  const got = await (await fetch(`${r.base}/signal`, { headers: head(KEY_B) })).json();
+  assert.equal(got.signals.length, 1);
+  assert.equal(JSON.parse(got.signals[0].data).from, "alice1");
+
+  const leeg = await (await fetch(`${r.base}/signal`, { headers: head(KEY_B) })).json();
+  assert.equal(leeg.signals.length, 0);
+
+  const turn = await (await fetch(`${r.base}/turn`)).json();
+  assert.equal(turn.own, false);
+});
+
 test("onbekende ontvanger wordt niet geaccepteerd", async (t) => {
   const r = await start();
   t.after(() => r.close());

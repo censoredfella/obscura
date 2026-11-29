@@ -85,7 +85,7 @@ function turnCredentials() {
     const expires = Math.floor(Date.now() / 1000) + ttl;
     const username = `${expires}:obscura`;
     const credential = createHmac("sha1", secret).update(username).digest("base64");
-    return { urls, username, credential, ttl };
+    return { urls, username, credential, ttl, own: true };
   }
   if (urls.length) {
     return {
@@ -93,6 +93,7 @@ function turnCredentials() {
       username: process.env.TURN_USER || "",
       credential: process.env.TURN_PASS || "",
       ttl,
+      own: true,
     };
   }
   // Fallback: publieke STUN + gratis TURN-relay, zodat bellen tussen netwerken
@@ -109,6 +110,9 @@ function turnCredentials() {
     username: "openrelayproject",
     credential: "openrelayproject",
     ttl,
+    // `own: false` betekent: geen eigen TURN. De client mag dan niet relay-only
+    // gaan, want dan blokkeert een trage of dode publieke relay elk gesprek.
+    own: false,
   };
 }
 

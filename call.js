@@ -15,6 +15,18 @@
   let seen = new Set();
   let timer = null;
   let callTimeout = null;
+  let remoteAudio = null;
+  // Kandidaten die aankomen voordat de remote description er is, bewaren we:
+  // addIceCandidate faalt anders en het gesprek komt niet op gang.
+  const iceQueue = [];
+
+  async function flushIce() {
+    while (iceQueue.length) {
+      const item = iceQueue.shift();
+      if (!pc || item.from !== currentPeer) continue;
+      try { await pc.addIceCandidate(item.candidate); } catch (_) {}
+    }
+  }
 
   const A = () => window.ObscuraApp;
   const setStatus = (t) => {
@@ -27,12 +39,12 @@
   async function turnInfo() {
     try {
       const res = await fetch("/turn");
-      if (!res.ok) return { servers: [], hasTurn: false };
+      if (!res.ok) return { servers: [], own: false };
       const j = await res.json();
       const servers = (j.urls || []).map((urls) => ({ urls, username: j.username, credential: j.credential }));
-      return { servers, hasTurn: servers.some((s) => /^turns?:/i.test(String(s.urls))) };
+      return { servers, own: j.own === true };
     } catch (_) {
-      return { servers: [], hasTurn: false };
+      return { servers: [], own: false };
     }
   }
 
@@ -40,19 +52,19 @@
     const peer = to || currentPeer;
     if (!peer || !A()?.code) return;
     try {
-      await A().api("/signal", { to: peer, from: A().code, payload, sig: A().signSignal(payload) });
+      // De relay bewaart één ondoorzichtige string per signaal (`data`); afzender,
+      // payload en handtekening zitten daarin. Zonder deze wrapping antwoordt
+      // /signal met 400 en komt er nooit een aanbod aan — bellen werkt dan niet.
+      const data = JSON.stringify({ from: A().code, payload, sig: A().signSignal(payload) });
+      const res = await A().api("/signal", { to: peer, data });
+      if (!res.ok && payload?.t !== "ice") setStatus("signaal mislukt (" + res.status + ")");
     } catch (_) {}
   }
 
   async function ensurePC() {
     if (pc) return pc;
-    const turn = await turnInfo();
-    pc = new RTCPeerConnection({
-      iceServers: turn.servers.length ? turn.servers : [{ urls: "stun:stun.l.google.com:19302" }],
-      // Alleen relay-kandidaten: de ander ziet je IP-adres dan niet.
-      iceTransportPolicy: turn.hasTurn ? "relay" : "all",
-    });
-    if (!turn.hasTurn) setStatus("let op: geen TURN — je IP is zichtbaar voor de ander");
+    // Eerst de microfoon: iOS/Safari geeft die toestemming alleen direct na de
+    // tik, en een netwerk-await daarvoor kan die gelegenheid laten verlopen.
     try {
       localStream = await navigator.mediaDevices.getUserMedia({
         audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
@@ -61,13 +73,29 @@
       setStatus("geen microfoon: " + e.message);
       throw e;
     }
+    const turn = await turnInfo();
+    pc = new RTCPeerConnection({
+      iceServers: turn.servers.length
+        ? turn.servers
+        : [{ urls: "stun:stun.l.google.com:19302" }, { urls: "stun:stun.cloudflare.com:3478" }],
+      // Relay-only alleen met een eigen TURN. Met de publieke terugval zou dit
+      // elke verbinding blokkeren zodra die relay niet meewerkt — ook tussen twee
+      // telefoons op dezelfde wifi.
+      iceTransportPolicy: turn.own ? "relay" : "all",
+    });
+    if (!turn.own) setStatus("verbinden… (je IP-adres is zichtbaar voor de ander)");
     localStream.getTracks().forEach((t) => pc.addTrack(t, localStream));
     pc.onicecandidate = (e) => { if (e.candidate) send({ t: "ice", candidate: e.candidate }); };
     pc.ontrack = (e) => {
-      const audio = new Audio();
-      audio.srcObject = e.streams[0];
-      audio.autoplay = true;
-      audio.play().catch(() => {});
+      if (!remoteAudio) {
+        remoteAudio = new Audio();
+        remoteAudio.autoplay = true;
+        remoteAudio.playsInline = true;
+        remoteAudio.style.display = "none";
+        document.body.appendChild(remoteAudio);
+      }
+      remoteAudio.srcObject = e.streams[0];
+      remoteAudio.play().catch(() => {});
     };
     pc.onconnectionstatechange = () => {
       if (!pc) return;
@@ -123,6 +151,7 @@
     if (m.t === "offer") {
       if (currentPeer === from && pc) {
         await pc.setRemoteDescription(m.sdp);
+        await flushIce();
         return;
       }
       pending = { from, sdp: m.sdp };
@@ -132,10 +161,15 @@
     if (m.t === "answer" && pc && currentPeer === from) {
       await pc.setRemoteDescription(m.sdp);
       setStatus("🔒 verbinden…");
+      await flushIce();
       return;
     }
-    if (m.t === "ice" && pc && currentPeer === from && m.candidate) {
-      try { await pc.addIceCandidate(m.candidate); } catch (_) {}
+    if (m.t === "ice" && m.candidate) {
+      if (pc && currentPeer === from) {
+        try { await pc.addIceCandidate(m.candidate); } catch (_) {}
+      } else {
+        iceQueue.push({ from, candidate: m.candidate });
+      }
       return;
     }
     if (m.t === "bye" && from === currentPeer) {
@@ -172,6 +206,8 @@
     muted = false;
     pending = null;
     currentPeer = null;
+    iceQueue.length = 0;
+    if (remoteAudio) { try { remoteAudio.srcObject = null; } catch (_) {} }
     stopRing();
     setStatus("🔒 ended");
     A()?.show?.("chats");
@@ -209,6 +245,7 @@
       try {
         await ensurePC();
         await pc.setRemoteDescription(sdp);
+        await flushIce();
         const answer = await pc.createAnswer();
         await pc.setLocalDescription(answer);
         await send({ t: "answer", sdp: pc.localDescription });
