@@ -22,14 +22,17 @@
     if (el) el.textContent = t;
   };
 
-  async function iceServers() {
+  // ICE-servers, en of er een echte TURN is. Zonder TURN kan relay-only niet en
+  // dan is je IP-adres zichtbaar voor de ander — dat zeggen we dan eerlijk.
+  async function turnInfo() {
     try {
       const res = await fetch("/turn");
-      if (!res.ok) return [{ urls: "stun:stun.l.google.com:19302" }];
+      if (!res.ok) return { servers: [], hasTurn: false };
       const j = await res.json();
-      return (j.urls || []).map((urls) => ({ urls, username: j.username, credential: j.credential }));
+      const servers = (j.urls || []).map((urls) => ({ urls, username: j.username, credential: j.credential }));
+      return { servers, hasTurn: servers.some((s) => /^turns?:/i.test(String(s.urls))) };
     } catch (_) {
-      return [{ urls: "stun:stun.l.google.com:19302" }];
+      return { servers: [], hasTurn: false };
     }
   }
 
@@ -43,7 +46,13 @@
 
   async function ensurePC() {
     if (pc) return pc;
-    pc = new RTCPeerConnection({ iceServers: await iceServers() });
+    const turn = await turnInfo();
+    pc = new RTCPeerConnection({
+      iceServers: turn.servers.length ? turn.servers : [{ urls: "stun:stun.l.google.com:19302" }],
+      // Alleen relay-kandidaten: de ander ziet je IP-adres dan niet.
+      iceTransportPolicy: turn.hasTurn ? "relay" : "all",
+    });
+    if (!turn.hasTurn) setStatus("let op: geen TURN — je IP is zichtbaar voor de ander");
     try {
       localStream = await navigator.mediaDevices.getUserMedia({
         audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },

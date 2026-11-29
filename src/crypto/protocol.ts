@@ -93,6 +93,15 @@ export function hkdf(ikm: Uint8Array, salt: Uint8Array, info: Uint8Array, length
   return out;
 }
 
+/**
+ * Argon2id voor de kluis op het toestel. Memory-hard, dus veel duurder om op
+ * een GPU of in de cloud te kraken dan PBKDF2 met dezelfde tijd op een telefoon.
+ * In de browser-PWA gemeten: 64 MB / 3 iteraties ≈ 230 ms.
+ */
+export function argon2idKey(secret: string, salt: Uint8Array, ops: number, mem: number): Uint8Array {
+  return s.crypto_pwhash(32, secret, salt, ops, mem, s.crypto_pwhash_ALG_ARGON2ID13);
+}
+
 export function generateKeyPair(): KeyPair {
   const privateKey = s.randombytes_buf(32);
   return { publicKey: s.crypto_scalarmult_base(privateKey), privateKey };

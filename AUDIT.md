@@ -19,7 +19,7 @@ Legenda: **opgelost** · **deels** · **open**
 | A5 | "HKDF-SHA256" was in werkelijkheid `crypto_auth` (M) | **opgelost** | `crypto_auth_hmacsha256` (libsodium-sumo) |
 | A6 | One-time prekey wordt nooit verbruikt/geroteerd (M) | **open** | bundel wordt één keer gemaakt |
 | A7 | `skipped`-sleutelmap onbegrensd (L) | **open** | per keten max. 1000, globaal onbegrensd |
-| B1 | PIN was decoratie: elke 4–6 cijfers opende de app (**K**) | **opgelost** | PIN → PBKDF2 → AES-256-GCM-kluis; 10 foute pogingen ⇒ wissen |
+| B1 | PIN was decoratie: elke 4–6 cijfers opende de app (**K**) | **opgelost** | geheim → **Argon2id** (64 MB) → AES-256-GCM-kluis; wachtwoordzin mogelijk; 10 foute pogingen ⇒ wissen |
 | B2 | Wissen liet identiteit en accessKey staan (H) | **opgelost** | `wipeLocal()` wist kluis, caches, service worker, pushabonnement |
 | B3 | Maar één contact mogelijk (H) | **opgelost** | contactenlijst met per contact een eigen sessie en chat |
 | B4 | `Math.random()` voor code en accessKey (H) | **opgelost** | `crypto.getRandomValues` |
@@ -75,6 +75,24 @@ De korte code (12 tekens) bestaat nog als instap: die werkt alleen zolang de and
 geregistreerd is, en geeft anders een duidelijke melding in plaats van een crash.
 
 ---
+
+## 2b. Niveau A voor VIP-gebruik (ronde 2)
+
+Naar aanleiding van het doel "sterker dan de standaard-apps op GrapheneOS"
+(zie `docs/STRATEGY.md`):
+
+- **Argon2id** in plaats van PBKDF2 voor de kluis, plus de keuze voor een
+  **wachtwoordzin** (min. 12 tekens) in plaats van 6 cijfers. Oude v2-kluizen
+  worden bij de eerste ontgrendeling automatisch omgezet.
+- **Safety numbers** per contact (60 cijfers uit beide identiteiten en beide
+  signeersleutels), met "vergeleken"-status die **automatisch vervalt** als de
+  sleutel van de ander verandert — inclusief waarschuwing bij het opnieuw
+  toevoegen van een contact met een andere sleutel.
+- **Bellen relay-only** (`iceTransportPolicy: "relay"`) zodra er een eigen TURN
+  is: de ander ziet dan je IP-adres niet. Zonder TURN zegt de app het eerlijk.
+- **Panic-code** naast de duress-PIN: wissen zonder decoy.
+- **QR als link** (`/#add=…`), zodat pairen op iOS met de Camera-app werkt, plus
+  een deelknop via de systeem-share.
 
 ## 3. Wat blijft open (eerlijk)
 

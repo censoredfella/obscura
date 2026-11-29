@@ -8,10 +8,13 @@ const C = window.ObscuraCore;
 const $ = (id) => document.getElementById(id);
 const enc = new TextEncoder();
 const dec = new TextDecoder();
-const STORE = "obscura.vault.v2";
+const STORE = "obscura.vault.v3";
+const STORE_LEGACY = "obscura.vault.v2";
 const ATTEMPTS = "obscura.attempts";
 const MAX_ATTEMPTS = 10;
-const ITER = 310000;
+const ITER = 310000; // alleen nog voor een oude v2-kluis
+const ARGON_OPS = 3;
+const ARGON_MEM = 64 * 1024 * 1024;
 
 // ---------- helpers ----------
 const b64 = (u8) => {
@@ -81,23 +84,53 @@ async function aesKey(pin, saltB64) {
     ["encrypt", "decrypt"],
   );
 }
+// Argon2id: memory-hard, dus veel duurder om te kraken dan PBKDF2 bij dezelfde wachttijd.
+async function argonKey(secret, saltB64) {
+  const raw = C.argon2idKey(secret, unb64(saltB64), ARGON_OPS, ARGON_MEM);
+  return crypto.subtle.importKey("raw", raw, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+}
 const digest = async (str) => new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(str)));
 
 async function saveVault() {
   if (!vault || !vkey) return;
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, vkey, enc.encode(JSON.stringify(vault)));
-  localStorage.setItem(STORE, JSON.stringify({ salt: vault.salt, iv: b64(iv), ct: b64(new Uint8Array(ct)) }));
+  localStorage.setItem(
+    STORE,
+    JSON.stringify({ v: 3, kdf: "argon2id", mode: vault.mode || "pin", salt: vault.salt, iv: b64(iv), ct: b64(new Uint8Array(ct)) }),
+  );
+  localStorage.removeItem(STORE_LEGACY);
 }
-async function openVault(pin) {
+function hasVault() {
+  return Boolean(localStorage.getItem(STORE) || localStorage.getItem(STORE_LEGACY));
+}
+function vaultMode() {
+  try {
+    return JSON.parse(localStorage.getItem(STORE) || "null")?.mode === "pass" ? "pass" : "pin";
+  } catch (_) {
+    return "pin";
+  }
+}
+async function openVault(secret) {
   const raw = localStorage.getItem(STORE);
-  if (!raw) return null;
-  const box = JSON.parse(raw);
-  const key = await aesKey(pin, box.salt);
-  const pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv: unb64(box.iv) }, key, unb64(box.ct));
-  const data = JSON.parse(dec.decode(pt));
-  data.salt = box.salt;
-  return { data, key };
+  if (raw) {
+    const box = JSON.parse(raw);
+    const key = await argonKey(secret, box.salt);
+    const pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv: unb64(box.iv) }, key, unb64(box.ct));
+    const data = JSON.parse(dec.decode(pt));
+    data.salt = box.salt;
+    return { data, key, legacy: false };
+  }
+  const old = localStorage.getItem(STORE_LEGACY);
+  if (old) {
+    const box = JSON.parse(old);
+    const key = await aesKey(secret, box.salt);
+    const pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv: unb64(box.iv) }, key, unb64(box.ct));
+    const data = JSON.parse(dec.decode(pt));
+    data.salt = box.salt;
+    return { data, key, legacy: true };
+  }
+  return null;
 }
 function persistSession(code) {
   if (!vault || !sessions[code]) return;
@@ -387,7 +420,16 @@ async function addContact(raw) {
   const contact = contactFromPayload(obj);
   if (!contact) return toast("Deze code is niet geldig ondertekend — niet toegevoegd.");
   if (contact.code === vault.code) return toast("Dat is je eigen code.");
-  vault.contacts[contact.code] = { ...vault.contacts[contact.code], ...contact };
+  const existing = vault.contacts[contact.code];
+  const sameKey = Boolean(existing && existing.id === contact.id && existing.sigPub === contact.sigPub);
+  if (existing && !sameKey) {
+    const ok = confirm(
+      "De sleutel van dit contact is veranderd. Dat kan betekenen dat iemand anders nu met die code meepraat.\n\nToch toevoegen?",
+    );
+    if (!ok) return;
+  }
+  // Verificatie hoort bij de sleutel: verandert die, dan vervalt ze.
+  vault.contacts[contact.code] = { ...existing, ...contact, verifiedFp: sameKey ? existing.verifiedFp || "" : "" };
   await saveVault();
   await ensureSession(contact.code);
   renderContacts();
@@ -398,7 +440,7 @@ async function addContact(raw) {
 
 // ---------- UI ----------
 function show(name) {
-  for (const s of ["setup", "lock", "chats", "conv", "contacts", "addcontact", "settings", "call", "decoy"]) {
+  for (const s of ["setup", "lock", "chats", "conv", "safety", "contacts", "addcontact", "settings", "call", "decoy"]) {
     const el = $(s);
     if (el) el.classList.add("hidden");
   }
@@ -414,13 +456,16 @@ function show(name) {
   if (name === "settings") renderSettings();
 }
 
+const myShareUrl = () => location.origin + "/#add=" + encodeURIComponent(myPayload());
+
 function renderMyCode() {
   if (!vault) return;
   const el = $("myCode");
   if (el) el.textContent = myPayload();
   const img = $("qr");
   if (img && window.QRCodeLib) {
-    QRCodeLib.toDataURL(myPayload(), { margin: 1, width: 200 }).then((u) => (img.src = u)).catch(() => {});
+    // De QR is een link: op de iPhone opent de Camera-app hem direct in Obscura.
+    QRCodeLib.toDataURL(myShareUrl(), { margin: 1, width: 220 }).then((u) => (img.src = u)).catch(() => {});
   }
 }
 
@@ -446,7 +491,55 @@ function renderChats() {
   }
 }
 
-function renderContacts() {
+// ---------- sleutel verifiëren (safety number) ----------
+// Cijfers die alleen uit jullie twee sleutels volgen. Vergelijk ze via een ander
+// kanaal: dan weet je dat de sleutel bij de persoon hoort en niet bij de relay.
+async function safetyNumber(code) {
+  const c = contactOf(code);
+  if (!c || !vault) return null;
+  const ids = [vault.identity.pub, c.id].sort().join("|");
+  const keys = [vault.sigPub, c.sigPub].sort().join("|");
+  const h = await digest("obscura-safety-v1|" + ids + "|" + keys);
+  const hex = [...h].map((b) => b.toString(16).padStart(2, "0")).join("");
+  const digits = [...hex].map((ch) => String(parseInt(ch, 16) % 10)).join("").slice(0, 60);
+  return digits.replace(/(.{5})/g, "$1 ").trim();
+}
+async function safetyFp(code) {
+  const num = await safetyNumber(code);
+  return num ? b64(await digest(num)).slice(0, 12) : "";
+}
+async function verifyState(code) {
+  const c = contactOf(code);
+  if (!c) return false;
+  const fp = await safetyFp(code);
+  return Boolean(fp && c.verifiedFp === fp);
+}
+async function openSafety(code) {
+  if (!contactOf(code)) return;
+  const num = await safetyNumber(code);
+  const fp = await safetyFp(code);
+  const okNow = Boolean(fp && contactOf(code).verifiedFp === fp);
+  $("safetyName").textContent = nameOf(code);
+  $("safetyNumber").textContent = num || "—";
+  $("safetyState").textContent = okNow
+    ? "Geverifieerd — je hebt deze cijfers zelf met dit contact vergeleken."
+    : "Niet geverifieerd. Vergelijk de cijfers via een ander kanaal.";
+  $("safetyState").style.color = okNow ? "var(--acc)" : "var(--mut)";
+  const btn = $("safetyTrustBtn");
+  btn.textContent = okNow ? "Verificatie intrekken" : "Deze cijfers kloppen";
+  btn.onclick = async () => {
+    const c = contactOf(code);
+    if (!c) return;
+    c.verifiedFp = okNow ? "" : fp;
+    await saveVault();
+    renderContacts();
+    openSafety(code);
+    toast(okNow ? "Verificatie ingetrokken" : "Sleutel geverifieerd");
+  };
+  show("safety");
+}
+
+async function renderContacts() {
   const list = $("contactList");
   if (!list) return;
   const codes = Object.keys(vault.contacts);
@@ -456,11 +549,12 @@ function renderContacts() {
     return;
   }
   for (const code of codes) {
+    const ok = await verifyState(code);
     const row = document.createElement("button");
     row.className = "row";
     row.innerHTML = `<div class="av">${esc(nameOf(code).slice(0, 1).toUpperCase())}</div>
-      <div class="meta"><b>${esc(nameOf(code))}</b><span>sleutel geverifieerd ✓</span></div>
-      <span class="timer">💬</span>`;
+      <div class="meta"><b>${esc(nameOf(code))}</b><span>${ok ? "sleutel vergeleken ✓" : "sleutel niet vergeleken"}</span></div>
+      <span class="timer">${ok ? "🔐" : "⚠"}</span>`;
     row.onclick = () => openChat(code);
     list.appendChild(row);
   }
@@ -505,7 +599,12 @@ function renderSettings() {
   $("autoLockSw")?.classList.toggle("on", !!vault.autoLock);
   $("notifSw")?.classList.toggle("on", !!vault.notif);
   const ds = $("duressState");
-  if (ds) ds.textContent = localStorage.getItem("obscura.duress") ? "Ingesteld · tweede PIN wist alles" : "Niet ingesteld · tweede PIN wist alles";
+  if (ds)
+    ds.textContent = localStorage.getItem("obscura.duress")
+      ? "Ingesteld · tweede PIN wist alles en toont een decoy"
+      : "Niet ingesteld · tweede PIN wist alles en toont een decoy";
+  const ps = $("panicState");
+  if (ps) ps.textContent = localStorage.getItem("obscura.panic") ? "Ingesteld · wist direct, zonder decoy" : "Niet ingesteld · wist direct, zonder decoy";
   const fp = $("myFingerprint");
   if (fp) fp.textContent = (vault.fingerprint || "").replace(/(.{4})/g, "$1 ").trim() || "—";
 }
@@ -536,16 +635,19 @@ function paintDots(id, len) {
 let pinBuffer = "";
 let setupStage = "first";
 let setupFirst = "";
+let pendingAdd = null; // contact uit een QR-link (#add=…), na het ontgrendelen toegevoegd
 
-async function doSetup(pin) {
+async function doSetup(secret, mode = "pin") {
   const salt = randB64(16);
-  vkey = await aesKey(pin, salt);
+  // Argon2id duurt bewust even (~200-400 ms): dat is de prijs per raadpoging.
+  vkey = await argonKey(secret, salt);
   const id = C.generateKeyPair();
   const bundle = C.buildPrekeyBundle(id);
   const sigPub = C.signingPublicKey(id);
   const fingerprint = b64(await digest(b64(sigPub))).slice(0, 16);
   vault = {
     salt,
+    mode,
     identity: { pub: b64(id.publicKey), priv: b64(id.privateKey) },
     sigPub: b64(sigPub),
     code: b64u(crypto.getRandomValues(new Uint8Array(9))),
@@ -572,16 +674,35 @@ async function doSetup(pin) {
   schedulePrune();
   show("chats");
   toast("Klaar. Deel je code via ✎ → Contact toevoegen.");
+  if (pendingAdd) {
+    const p = pendingAdd;
+    pendingAdd = null;
+    show("addcontact");
+    addContact(p);
+  }
 }
 
-async function tryUnlock(pin) {
+async function tryUnlock(secret) {
   const attempts = Number(localStorage.getItem(ATTEMPTS) || 0);
-  // Duress-PIN staat buiten de vault (die is met de echte PIN versleuteld).
+  // Panic-code: wist direct, zonder decoy.
+  try {
+    const raw = localStorage.getItem("obscura.panic");
+    if (raw) {
+      const p = JSON.parse(raw);
+      if (b64(await pbkdf2Bits(secret, p.salt, 256)) === p.hash) {
+        await wipeLocal();
+        toast("Alles gewist.");
+        location.reload();
+        return;
+      }
+    }
+  } catch (_) {}
+  // Duress-PIN staat buiten de vault (die is met het echte geheim versleuteld).
   try {
     const raw = localStorage.getItem("obscura.duress");
     if (raw) {
       const d = JSON.parse(raw);
-      if (b64(await pbkdf2Bits(pin, d.salt, 256)) === d.hash) {
+      if (b64(await pbkdf2Bits(secret, d.salt, 256)) === d.hash) {
         await wipeLocal();
         show("decoy");
         return;
@@ -590,7 +711,7 @@ async function tryUnlock(pin) {
   } catch (_) {}
   let opened = null;
   try {
-    opened = await openVault(pin);
+    opened = await openVault(secret);
   } catch (_) {
     opened = null;
   }
@@ -599,6 +720,7 @@ async function tryUnlock(pin) {
     localStorage.setItem(ATTEMPTS, String(n));
     pinBuffer = "";
     paintDots("pin", 0);
+    if ($("lockPassInput")) $("lockPassInput").value = "";
     if (n >= MAX_ATTEMPTS) {
       await wipeLocal();
       toast("Te veel pogingen — alles gewist.");
@@ -606,12 +728,18 @@ async function tryUnlock(pin) {
       return;
     }
     const left = MAX_ATTEMPTS - n;
-    $("lockNote").textContent = `Onjuiste PIN · nog ${left} poging${left === 1 ? "" : "en"}`;
+    $("lockNote").textContent = `Onjuist · nog ${left} poging${left === 1 ? "" : "en"}`;
     return;
   }
   localStorage.setItem(ATTEMPTS, "0");
   vault = opened.data;
   vkey = opened.key;
+  if (opened.legacy) {
+    // Oude PBKDF2-kluis: meteen opnieuw versleutelen met Argon2id.
+    vkey = await argonKey(secret, vault.salt);
+    vault.mode = "pin";
+    await saveVault();
+  }
   sessions = {};
   for (const [code, blob] of Object.entries(vault.sessions || {})) {
     try { sessions[code] = C.importSession(blob); } catch (_) {}
@@ -619,11 +747,18 @@ async function tryUnlock(pin) {
   unlocked = true;
   pinBuffer = "";
   paintDots("pin", 0);
+  if ($("lockPassInput")) $("lockPassInput").value = "";
   await register();
   startPoll();
   schedulePrune();
   if (vault.notif) subscribePush();
   show("chats");
+  if (pendingAdd) {
+    const p = pendingAdd;
+    pendingAdd = null;
+    show("addcontact");
+    addContact(p);
+  }
 }
 
 function lockNow() {
@@ -665,7 +800,7 @@ buildPad("setupPad", (d) => {
       paintDots("setupPin", 0);
       $("setupHint").textContent = "Nog een keer, om typefouten uit te sluiten.";
     } else if (pinBuffer === setupFirst) {
-      doSetup(pinBuffer);
+      doSetup(pinBuffer, "pin");
     } else {
       setupStage = "first";
       setupFirst = "";
@@ -682,6 +817,96 @@ buildPad("key", (d) => {
   paintDots("pin", pinBuffer.length);
   if (pinBuffer.length === 6) tryUnlock(pinBuffer);
 }, () => { if (pinBuffer.length === 6) tryUnlock(pinBuffer); });
+
+// ---------- wachtwoordzin (sterker dan 6 cijfers) ----------
+let setupMode = "pin";
+let passStage = "first";
+let passFirst = "";
+
+function showPassSetup() {
+  setupMode = "pass";
+  $("setupPad")?.classList.add("hidden");
+  $("setupPin")?.classList.add("hidden");
+  $("usePassBtn")?.classList.add("hidden");
+  $("setupPass")?.classList.remove("hidden");
+  $("setupHint").textContent = "Kies een wachtwoordzin. Die ontgrendelt de kluis op dit toestel — er is geen herstel.";
+  setTimeout(() => $("setupPassInput")?.focus(), 60);
+}
+
+async function submitSetupPass() {
+  const el = $("setupPassInput");
+  const v = (el?.value || "").trim();
+  if (v.length < 12) return toast("Gebruik minstens 12 tekens.");
+  if (passStage === "first") {
+    passFirst = v;
+    passStage = "confirm";
+    if (el) el.value = "";
+    $("setupPassNote").textContent = "Herhaal de wachtwoordzin.";
+    return;
+  }
+  if (v !== passFirst) {
+    passStage = "first";
+    passFirst = "";
+    if (el) el.value = "";
+    $("setupPassNote").textContent = "Niet gelijk. Probeer opnieuw.";
+    return;
+  }
+  await doSetup(v, "pass");
+}
+
+function showPassUnlock() {
+  $("pin")?.classList.add("hidden");
+  $("key")?.classList.add("hidden");
+  $("lockPass")?.classList.remove("hidden");
+  show("lock");
+  setTimeout(() => $("lockPassInput")?.focus(), 80);
+}
+
+async function submitUnlockPass() {
+  const v = $("lockPassInput")?.value || "";
+  if (v.length < 4) return;
+  await tryUnlock(v);
+}
+
+on("usePassBtn", showPassSetup);
+on("setupPassOk", submitSetupPass);
+on("lockPassOk", submitUnlockPass);
+on("verifyBtn", () => {
+  if (currentChat) openSafety(currentChat);
+});
+on("safetyBack", () => {
+  if (currentChat) openChat(currentChat);
+  else show("chats");
+});
+on("panicBtn", async () => {
+  const pin = prompt("Panic-code (6 cijfers). Wie deze invoert, wist alles direct — zonder decoy.");
+  if (!pin || !/^\d{6}$/.test(pin)) return toast("Gebruik 6 cijfers.");
+  const salt = randB64(16);
+  localStorage.setItem("obscura.panic", JSON.stringify({ salt, hash: b64(await pbkdf2Bits(pin, salt, 256)) }));
+  renderSettings();
+  toast("Panic-code ingesteld");
+});
+on("shareBtn", async () => {
+  const text = myPayload();
+  if (navigator.share) {
+    try {
+      await navigator.share({ title: "Obscura", text });
+      return;
+    } catch (_) {}
+  }
+  try {
+    await navigator.clipboard.writeText(text);
+    toast("Code gekopieerd");
+  } catch (_) {
+    toast("Delen lukte niet — selecteer de code hierboven");
+  }
+});
+$("setupPassInput")?.addEventListener("keydown", (e) => {
+  if (e.key === "Enter") submitSetupPass();
+});
+$("lockPassInput")?.addEventListener("keydown", (e) => {
+  if (e.key === "Enter") submitUnlockPass();
+});
 
 document.querySelectorAll("[data-tabs] button").forEach((b) => (b.onclick = () => show(b.dataset.tab)));
 document.addEventListener("visibilitychange", () => {
@@ -878,9 +1103,21 @@ window.ObscuraApp = {
     return;
   }
   await C.initSodium();
-  if (!localStorage.getItem(STORE)) {
+  // QR-link (#add=…): bewaren tot de kluis open is, dan meteen toevoegen.
+  const m = location.hash.match(/^#add=(.+)$/);
+  if (m) {
+    try {
+      pendingAdd = decodeURIComponent(m[1]);
+    } catch (_) {
+      pendingAdd = null;
+    }
+    history.replaceState(null, "", location.pathname);
+  }
+  if (!hasVault()) {
     show("setup");
+    if (pendingAdd) toast("Stel eerst een PIN of wachtwoordzin in — daarna wordt het contact toegevoegd.");
     return;
   }
-  show("lock");
+  if (vaultMode() === "pass") showPassUnlock();
+  else show("lock");
 })();

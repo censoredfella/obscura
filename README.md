@@ -65,15 +65,15 @@ tussen netwerken in ieder geval werkt. Voor echte privacy zet je je eigen TURN
 - **Berichten**: ChaCha20-Poly1305 met de header en de X3DH-`associatedData` als
   AEAD-data; de plaintext wordt binair opgevuld, zodat elke blob precies 1024
   bytes is en de lengte niets verraadt. De relay ziet nooit de afzender.
-- **Op het toestel**: één AES-256-GCM-blob (`obscura.vault.v2`) met een sleutel
-  uit PBKDF2-SHA256 (310k iteraties) over je PIN. Contacten, identiteit en
-  ratchet-sessies staan daarin. Berichten zelf staan alleen in het geheugen en
-  verdwijnen na de ingestelde tijd.
-- **Bellen**: WebRTC (DTLS-SRTP) met signalering via de relay. De beller is
-  ondertekend, dus een inkomend gesprek kan niet vervalst worden. Inkomende
-  gesprekken hebben een eigen scherm met opnemen/weigeren.
-- **Wissen**: "Wis alle data nu" en de duress-PIN verwijderen de kluis, de
-  caches, de service worker en het pushabonnement van dit toestel.
+- **Op het toestel**: één AES-256-GCM-blob (`obscura.vault.v3`) met een sleutel uit **Argon2id** (64 MB, 3 iteraties) over je PIN of wachtwoordzin. Contacten, identiteit en ratchet-sessies staan daarin. Berichten zelf staan alleen in het geheugen en verdwijnen na de ingestelde tijd.
+- **Verifiëren**: per contact een safety number van 60 cijfers, opgebouwd uit beide identiteiten en beide signeersleutels. Je vergelijkt hem via een ander kanaal en markeert het contact daarna als geverifieerd. Verandert de sleutel van de ander, dan vervalt de verificatie automatisch.
+- **Bellen**: WebRTC (DTLS-SRTP) met signalering via de relay. De beller is ondertekend, dus een inkomend gesprek kan niet vervalst worden. Met een eigen TURN gaan gesprekken **relay-only**, zodat de ander je IP-adres niet ziet.
+- **Wissen**: "Wis alle data nu", de duress-PIN (wist alles en toont een decoy) en
+de panic-code (wist direct, zonder decoy) verwijderen de kluis, de caches, de
+service worker en het pushabonnement van dit toestel.
+- **Pairen op iPhone**: de QR is een link (`/#add=…`). Scan hem met de
+Camera-app, stel een geheim in, en het contact staat er meteen in. Geen
+in-app scanner nodig (Safari heeft geen `BarcodeDetector`).
 
 ## Wat er (nog) niet is
 
@@ -83,8 +83,9 @@ tussen netwerken in ieder geval werkt. Voor echte privacy zet je je eigen TURN
 - **Native app**: een PWA kan geen USB-debugging blokkeren, geen "alleen veilig
   opladen" afdwingen en geen gegevens buiten de browserprofiel-map ontoegankelijk
   maken. Dat is OS-werk (GrapheneOS-achtig), geen webapp-werk. Zie `AUDIT.md`.
-- **iOS**: achtergrondmeldingen en pushgedrag verschillen per iOS-versie; getest
-  in Chromium, niet op een echte iPhone.
+- **iOS**: getest in Chromium, niet op een echte iPhone. Zet de app op het
+  beginscherm; Safari kan opslag van niet-geïnstalleerde sites na verloop van
+tijd opruimen, en dan is de identiteit weg (er is geen herstel).
 
 ## Deploy
 

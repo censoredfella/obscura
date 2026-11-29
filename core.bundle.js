@@ -30,6 +30,7 @@ var ObscuraCore = (() => {
   var browser_entry_exports = {};
   __export(browser_entry_exports, {
     BUCKET: () => BUCKET,
+    argon2idKey: () => argon2idKey,
     buildPrekeyBundle: () => buildPrekeyBundle,
     cloneSession: () => cloneSession,
     createInitiatorSession: () => createInitiatorSession,
@@ -3528,6 +3529,9 @@ var ObscuraCore = (() => {
       counter++;
     }
     return out;
+  }
+  function argon2idKey(secret, salt, ops, mem) {
+    return s2.crypto_pwhash(32, secret, salt, ops, mem, s2.crypto_pwhash_ALG_ARGON2ID13);
   }
   function generateKeyPair() {
     const privateKey = s2.randombytes_buf(32);
