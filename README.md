@@ -26,6 +26,7 @@ op het toestel (zonder PIN is er geen herstel).
 | `npm run dev` | idem, met herstart bij wijzigingen |
 | `npm run build:core` | `src/crypto` → `core.bundle.js` (esbuild) |
 | `npm run build:qr` | `src/qr` → `qrcode.bundle.js` |
+| `npm run build:card` | `docs/obscura-qr.png` + `docs/obscura-install.pdf` (toegangskaart met QR) |
 | `npm run embed` | `webfiles.ts` opnieuw genereren uit de bestanden in de repo |
 | `npm run build` | alle drie hierboven |
 | `npm test` | 16 tests (crypto, ratchet, relay, TTL, rate limit) |
@@ -56,9 +57,11 @@ tussen netwerken in ieder geval werkt. Voor echte privacy zet je je eigen TURN
 ## Hoe het werkt
 
 - **Identiteit**: X25519-sleutelpaar op het toestel. Deelbare code is
-  `OB1:<base64url>` met daarin de code, de publieke identiteit, de signed prekey,
-  de one-time prekey en de handtekening. Een korte code werkt ook, maar alleen
-  als die persoon op dat moment geregistreerd is.
+  `OB2:<base64url>`: een compacte binaire bundel met de code, de publieke
+  identiteit, de signed prekey, de one-time prekey en de handtekening (279 in
+  plaats van 450 tekens, zodat de QR grof genoeg blijft om te scannen). Oude
+  `OB1:`-codes worden nog gelezen. Een korte code werkt ook, maar alleen als die
+  persoon op dat moment geregistreerd is.
 - **Handshake**: X3DH, daarna Double Ratchet. De handtekening op de prekey wordt
   **geverifieerd** voordat er een sessie ontstaat, dus de relay kan zich er niet
   tussen zetten.
@@ -71,9 +74,13 @@ tussen netwerken in ieder geval werkt. Voor echte privacy zet je je eigen TURN
 - **Wissen**: "Wis alle data nu", de duress-PIN (wist alles en toont een decoy) en
 de panic-code (wist direct, zonder decoy) verwijderen de kluis, de caches, de
 service worker en het pushabonnement van dit toestel.
-- **Pairen op iPhone**: de QR is een link (`/#add=…`). Scan hem met de
-Camera-app, stel een geheim in, en het contact staat er meteen in. Geen
-in-app scanner nodig (Safari heeft geen `BarcodeDetector`).
+- **Pairen op iPhone**: de QR is een link (`/#add=…`) van 1024 px met vier
+  modules stilrand. Tik erop voor een groot wit scherm en scan hem met de
+  Camera-app van het andere toestel. De knop "Scan QR-code" werkt op Safari
+  dankzij de ingebakken jsQR-decoder (Safari heeft zelf geen `BarcodeDetector`).
+- **Installatiekaart**: `docs/obscura-install.pdf` is een A4-kaart met de QR naar
+  de live app en de drie stappen per toestel; `docs/obscura-qr.png` is dezelfde
+  QR als afbeelding. Opnieuw maken met `APP_URL=https://… npm run build:card`.
 
 ## Wat er (nog) niet is
 

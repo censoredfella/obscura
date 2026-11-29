@@ -46,6 +46,13 @@ Extra, onderweg gevonden en gerepareerd:
 
 - De QR-bundel overschreef zijn eigen global (`var QRCodeLib = (() => { window.QRCodeLib = … })()`),
   waardoor de QR-code **nooit** werkte. Nu opnieuw gebouwd zonder `globalName`.
+- De pair-QR was in de praktijk onscanbaar: de code was 450 tekens (QR-versie 17,
+  85×85 modules), getekend op 220 px en met één module stilrand, en de browser
+  vergrootte dat op een retina-scherm uit. Nu een compacte `OB2:`-payload (279
+  tekens, versie 13, 69×69), getekend op 1024 px met vier modules stilrand,
+  groter weergegeven en tikbaar voor een volledig wit scherm. `Scan QR-code`
+  leunde op `BarcodeDetector` (niet in Safari) en heeft nu een ingebakken
+  jsQR-decoder, zodat scannen ook op de iPhone werkt; `OB1:` blijft leesbaar.
 - De prekeys' **privésleutels** werden niet opgeslagen, waardoor een toestel geen
   inkomende X3DH kon afronden (alleen de initiator kon iets sturen).
 - De same-origin-check weigerde elke POST achter een proxy die de `Host` herschrijft;

@@ -382,16 +382,44 @@ async function sendMemo(code, blob, mime) {
 }
 
 // ---------- contacten ----------
+// Deelbare code: compact binair (OB2) in plaats van JSON met veldnamen.
+// Dat scheelt ~40% (450 → 276 tekens), waardoor de QR veel grovere blokjes
+// krijgt en op een telefoonscherm leesbaar blijft. Oude OB1-codes blijven werken.
 function myPayload() {
-  return "OB1:" + b64u(enc.encode(JSON.stringify({
-    v: 1,
-    code: vault.code,
-    id: vault.identity.pub,
-    spk: vault.bundle.spk.pub,
-    opk: vault.bundle.opk.pub,
-    sig: vault.bundle.sig,
-    sigPub: vault.sigPub,
-  })));
+  const code = enc.encode(vault.code);
+  const raw = new Uint8Array(2 + code.length + 32 + 32 + 32 + 64 + 32);
+  raw[0] = 2;
+  raw[1] = code.length;
+  let o = 2;
+  raw.set(code, o);
+  o += code.length;
+  for (const part of [vault.identity.pub, vault.bundle.spk.pub, vault.bundle.opk.pub]) {
+    raw.set(unb64(part), o);
+    o += 32;
+  }
+  raw.set(unb64(vault.bundle.sig), o);
+  o += 64;
+  raw.set(unb64(vault.sigPub), o);
+  return "OB2:" + b64u(raw);
+}
+
+// Leest zowel OB1 (JSON) als OB2 (binair). Geeft hetzelfde object terug.
+function payloadObject(text) {
+  if (text.startsWith("OB1:")) {
+    try { return JSON.parse(dec.decode(unb64u(text.slice(4)))); } catch (_) { return null; }
+  }
+  if (text.startsWith("OB2:")) {
+    const raw = unb64u(text.slice(4));
+    if (raw.length < 2 || raw[0] !== 2) return null;
+    const len = raw[1];
+    if (len < 1 || len > 120 || raw.length !== 2 + len + 32 + 32 + 32 + 64 + 32) return null;
+    let o = 2;
+    const code = dec.decode(raw.subarray(o, o + len));
+    o += len;
+    const take = (n) => { const out = b64(raw.subarray(o, o + n)); o += n; return out; };
+    return { v: 1, code, id: take(32), spk: take(32), opk: take(32), sig: take(64), sigPub: take(32) };
+  }
+  return null;
 }
 function contactFromPayload(obj) {
   if (!obj || obj.v !== 1 || !obj.code || !obj.id || !obj.spk || !obj.opk || !obj.sig || !obj.sigPub) return null;
@@ -408,8 +436,9 @@ async function addContact(raw) {
   const text = (raw || "").trim();
   if (!text) return toast("Voer een code in.");
   let obj = null;
-  if (text.startsWith("OB1:")) {
-    try { obj = JSON.parse(dec.decode(unb64u(text.slice(4)))); } catch (_) { return toast("Code niet leesbaar."); }
+  if (text.startsWith("OB1:") || text.startsWith("OB2:")) {
+    obj = payloadObject(text);
+    if (!obj) return toast("Code niet leesbaar.");
   } else {
     // korte code: alleen bruikbaar als die persoon nu geregistreerd is
     const res = await fetch("/pubkey?userId=" + encodeURIComponent(text));
@@ -452,7 +481,10 @@ function show(name) {
   if (name === "chats") renderChats();
   if (name === "contacts") renderContacts();
   if (name === "addcontact") renderMyCode();
-  if (name !== "addcontact") stopScan();
+  if (name !== "addcontact") {
+    stopScan();
+    $("qrFull")?.classList.add("hidden");
+  }
   if (name === "settings") renderSettings();
 }
 
@@ -463,11 +495,28 @@ function renderMyCode() {
   const el = $("myCode");
   if (el) el.textContent = myPayload();
   const img = $("qr");
-  if (img && window.QRCodeLib) {
-    // De QR is een link: op de iPhone opent de Camera-app hem direct in Obscura.
-    QRCodeLib.toDataURL(myShareUrl(), { margin: 1, width: 220 }).then((u) => (img.src = u)).catch(() => {});
-  }
+  if (!img || !window.QRCodeLib) return;
+  // De QR is een link: op de iPhone opent de Camera-app hem direct in Obscura.
+  // Groot tekenen met vier modules stilrand: een QR van 220 px die de browser
+  // op een retina-scherm uitvergroot, is voor een camera niet te lezen.
+  QRCodeLib.toDataURL(myShareUrl(), { errorCorrectionLevel: "M", margin: 4, width: 1024 })
+    .then((u) => {
+      img.src = u;
+      const big = $("qrBig");
+      if (big) big.src = u;
+    })
+    .catch(() => {});
 }
+
+// Tik op de QR: groot, wit scherm, zodat het andere toestel hem kan scannen.
+on("qr", () => {
+  const img = $("qr");
+  const big = $("qrBig");
+  if (!img?.src || !big) return;
+  big.src = img.src;
+  $("qrFull").classList.remove("hidden");
+});
+on("qrFullClose", () => $("qrFull").classList.add("hidden"));
 
 function renderChats() {
   const list = $("chatList");
@@ -1021,7 +1070,10 @@ on("acceptBtn", () => window.ObscuraCall?.accept());
 on("declineBtn", () => window.ObscuraCall?.decline());
 
 on("scanBtn", async () => {
-  if (!("BarcodeDetector" in window)) return toast("QR scannen wordt hier niet ondersteund — plak de code.");
+  // Safari heeft geen BarcodeDetector; daarvoor decodeert jsQR de beelden zelf.
+  const hasDetector = "BarcodeDetector" in window;
+  const hasJsQr = typeof window.jsQR === "function";
+  if (!hasDetector && !hasJsQr) return toast("QR scannen wordt hier niet ondersteund — plak de code.");
   if (scanStream) return stopScan();
   try {
     scanStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" } });
@@ -1029,24 +1081,34 @@ on("scanBtn", async () => {
     v.srcObject = scanStream;
     v.classList.remove("hidden");
     await v.play().catch(() => {});
-    const det = new BarcodeDetector({ formats: ["qr_code"] });
+    const det = hasDetector ? new BarcodeDetector({ formats: ["qr_code"] }) : null;
     const canvas = document.createElement("canvas");
-    const ctx = canvas.getContext("2d");
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
     const tick = async () => {
       if (!scanStream) return;
       if (v.videoWidth) {
-        canvas.width = v.videoWidth;
-        canvas.height = v.videoHeight;
+        // Klein genoeg houden: een telefoonfilmbeeld van 4K decoderen per frame
+        // is op iOS te traag om op te richten.
+        const scale = Math.min(1, 720 / v.videoWidth);
+        canvas.width = Math.round(v.videoWidth * scale);
+        canvas.height = Math.round(v.videoHeight * scale);
         ctx.drawImage(v, 0, 0, canvas.width, canvas.height);
+        let value = null;
         try {
-          const codes = await det.detect(canvas);
-          if (codes && codes.length) {
-            const value = codes[0].rawValue;
-            stopScan();
-            addContact(value);
-            return;
+          if (det) {
+            const codes = await det.detect(canvas);
+            if (codes && codes.length) value = codes[0].rawValue;
+          } else {
+            const frame = ctx.getImageData(0, 0, canvas.width, canvas.height);
+            const found = window.jsQR(frame.data, frame.width, frame.height, { inversionAttempts: "dontInvert" });
+            if (found && found.data) value = found.data;
           }
         } catch (_) {}
+        if (value) {
+          stopScan();
+          addContact(value);
+          return;
+        }
       }
       requestAnimationFrame(tick);
     };
@@ -1104,6 +1166,7 @@ window.ObscuraApp = {
   }
   await C.initSodium();
   // QR-link (#add=…): bewaren tot de kluis open is, dan meteen toevoegen.
+  // Werkt voor OB1- en OB2-codes, met of zonder nieuwe app-versie.
   const m = location.hash.match(/^#add=(.+)$/);
   if (m) {
     try {

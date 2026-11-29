@@ -1,14 +1,19 @@
-// Bouwt src/qr → qrcode.bundle.js. Zonder globalName: de entry zet zelf
-// window.QRCodeLib, en een globalName zou dat overschrijven.
+// Bouwt twee bundels:
+//   qrcode.bundle.js  QR tekenen (window.QRCodeLib), zonder globalName: de entry
+//                     zet de global zelf, en een globalName zou dat overschrijven.
+//   scan.bundle.js    QR lezen (window.jsQR) voor Safari, dat geen
+//                     BarcodeDetector heeft.
 import { build } from "esbuild";
 
-await build({
-  entryPoints: ["src/qr/browser-entry.ts"],
+const common = {
   bundle: true,
   format: "iife",
   platform: "browser",
   target: ["es2020"],
-  outfile: "qrcode.bundle.js",
   legalComments: "none",
+  minify: true,
   logLevel: "info",
-});
+};
+
+await build({ ...common, entryPoints: ["src/qr/browser-entry.ts"], outfile: "qrcode.bundle.js" });
+await build({ ...common, entryPoints: ["src/qr/scan-entry.ts"], outfile: "scan.bundle.js" });

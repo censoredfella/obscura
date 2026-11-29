@@ -12,6 +12,7 @@ const SERVED = [
   "call.js",
   "core.bundle.js",
   "qrcode.bundle.js",
+  "scan.bundle.js",
   "sw.js",
   "manifest.webmanifest",
   "icon-192.png",

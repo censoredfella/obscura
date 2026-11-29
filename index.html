@@ -69,7 +69,8 @@
   .fab{position:absolute;right:16px;bottom:calc(env(safe-area-inset-bottom) + 78px);width:56px;height:56px;border-radius:50%;background:var(--acc);color:#000;border:none;font-size:26px;display:flex;align-items:center;justify-content:center}
   #chats{position:relative}
   .code{font-family:ui-monospace,Menlo,monospace;font-size:13px;word-break:break-all;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:10px;color:var(--acc)}
-  #qr{background:#fff;border-radius:12px;padding:6px}
+  #qr{width:min(80vw,340px);height:auto;background:#fff;border-radius:14px;padding:14px;image-rendering:pixelated;display:block}
+  #qrFull img{width:min(88vmin,560px);height:auto;image-rendering:pixelated}
   textarea{width:100%;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px;color:var(--txt);font-size:15px;font-family:inherit}
   input.pass{width:100%;max-width:340px;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;color:var(--txt);font-size:17px;text-align:center}
   .finger{font-family:ui-monospace,Menlo,monospace;font-size:15px;line-height:1.9;letter-spacing:1px;color:var(--acc);background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;text-align:center;word-spacing:6px}
@@ -159,8 +160,8 @@
     <div class="set">
       <div class="note">Jouw code — deel hem met één iemand tegelijk. Wie hem heeft kan je berichten sturen.</div>
       <div style="padding:0 16px 12px"><div class="code" id="myCode">----</div></div>
-      <div style="display:flex;justify-content:center;padding-bottom:8px"><img id="qr" width="200" height="200" alt="QR"/></div>
-      <div class="note" style="padding-top:0">Op een iPhone: scan deze QR met de Camera-app. Hij opent Obscura met jouw sleutel erin.</div>
+      <div style="display:flex;justify-content:center;padding-bottom:8px"><img id="qr" width="340" height="340" alt="QR-code met jouw sleutel" title="Tik om te vergroten"/></div>
+      <div class="note" style="padding-top:0">Op een iPhone: tik op de QR om hem groot te maken, en richt de Camera-app van het andere toestel erop. Hij opent Obscura met jouw sleutel erin.</div>
       <div style="padding:0 16px 12px;display:flex;gap:8px">
         <button id="copyCodeBtn" style="flex:1">Kopieer code</button>
         <button id="shareBtn" style="flex:1">Deel</button>
@@ -170,7 +171,7 @@
         <textarea id="codeInput" rows="3" placeholder="Plak hier de code (OB1:…)"></textarea>
         <button class="acc" id="addCodeBtn" style="width:100%">Toevoegen</button>
         <button id="scanBtn" style="width:100%">📷 Scan QR-code</button>
-        <video id="scanVid" playsinline class="hidden" style="width:100%;border-radius:12px;background:#000"></video>
+        <video id="scanVid" playsinline muted autoplay class="hidden" style="width:100%;border-radius:12px;background:#000"></video>
       </div>
       <div class="note" id="addNote">De code bevat de sleutel van de ander. Hij wordt hier gecontroleerd, dus de server kan niemand ertussen schuiven.</div>
     </div>
@@ -229,8 +230,14 @@
   </section>
 
 </div>
+<div id="qrFull" class="hidden" style="position:fixed;inset:0;z-index:120;background:#fff;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:20px;padding:20px">
+  <img id="qrBig" alt="QR-code met jouw sleutel"/>
+  <div style="color:#3A4149;font-size:14px;text-align:center">Camera-app van het andere toestel hierop richten</div>
+  <button id="qrFullClose" style="background:#0B0F14;color:#fff;border:none;border-radius:12px;padding:12px 22px;font-size:15px">Sluiten</button>
+</div>
 <script src="core.bundle.js"></script>
 <script src="qrcode.bundle.js"></script>
+<script src="scan.bundle.js"></script>
 <script type="module" src="app.js"></script>
 <script src="call.js"></script>
 </body>
