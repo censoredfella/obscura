@@ -308,9 +308,22 @@ async function poll() {
         if (hit.text === "\u0000HS") continue;
         let env = null;
         if (hit.text[0] === "{") { try { env = JSON.parse(hit.text); } catch (_) {} }
-        if (env && env.t === "memo") {
-          const url = await decryptMemo(hit.code, env);
-          if (url) pushMsg(hit.code, { mine: false, text: "🎙 Spraakbericht", audio: url, ts: Date.now(), expiresAt: Date.now() + ttlMs() });
+        if (env && (env.t === "memo" || env.t === "media")) {
+          const kind = env.kind || (env.t === "memo" ? "memo" : "file");
+          const url = await decryptMedia(hit.code, env);
+          if (!url) {
+            toast("Bijlage van " + nameOf(hit.code) + " kon niet worden ontsleuteld");
+          } else {
+            const label = kind === "memo" ? "🎙 Spraakbericht" : kind === "image" ? "📷 Foto" : "📎 " + (env.name || "Bestand");
+            pushMsg(hit.code, {
+              mine: false,
+              text: label,
+              ts: Date.now(),
+              expiresAt: Date.now() + ttlMs(),
+              ...(kind === "memo" ? { audio: url } : { media: { kind, url, mime: env.mime, name: env.name } }),
+            });
+            notifyGeneric(hit.code);
+          }
         } else {
           pushMsg(hit.code, { mine: false, text: hit.text, ts: Date.now(), expiresAt: Date.now() + ttlMs() });
           notifyGeneric(hit.code);
@@ -339,43 +352,68 @@ function notifyGeneric(code) {
   }
 }
 
-// ---------- spraakberichten ----------
-async function decryptMemo(code, env) {
+// ---------- memo's, foto's en bestanden ----------
+// De inhoud gaat als AES-256-GCM-blob naar /blob; de sleutel (32 bytes) reist
+// mee in een gewoon ratchet-bericht. Zo blijft de bijlage end-to-end
+// versleuteld en past de envelop ruim binnen één bericht (max 994 bytes).
+// De oude vorm (sleutel als los ratchet-bericht van 1024 bytes) paste daar nooit
+// in — dat was de foutmelding bij het opnemen van een memo.
+const MAX_UPLOAD = 8 * 1024 * 1024;
+
+async function decryptMedia(code, env) {
   try {
-    const session = sessions[code];
-    if (!session) return null;
     const res = await api(`/blob?id=${encodeURIComponent(env.blobId)}`);
     if (!res.ok) return null;
     const { data } = await res.json();
-    const keyBytes = C.decrypt(session, { dh: unb64(env.keyHeader.dh), pn: env.keyHeader.pn | 0, n: env.keyHeader.n | 0 }, unb64(env.keyCt));
-    const key = await crypto.subtle.importKey("raw", keyBytes, { name: "AES-GCM" }, false, ["decrypt"]);
+    let rawKey = env.key ? unb64(env.key) : null;
+    if (!rawKey && env.keyHeader) {
+      // Oude vorm: sleutel zat in een apart ratchet-bericht.
+      const session = sessions[code];
+      if (!session) return null;
+      rawKey = C.decrypt(session, { dh: unb64(env.keyHeader.dh), pn: env.keyHeader.pn | 0, n: env.keyHeader.n | 0 }, unb64(env.keyCt));
+    }
+    if (!rawKey) return null;
+    const key = await crypto.subtle.importKey("raw", rawKey, { name: "AES-GCM" }, false, ["decrypt"]);
     const pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv: new Uint8Array(env.iv) }, key, unb64(data));
-    return URL.createObjectURL(new Blob([pt], { type: env.mime || "audio/mp4" }));
+    return URL.createObjectURL(new Blob([pt], { type: env.mime || "application/octet-stream" }));
   } catch (_) {
     return null;
   }
 }
 
+// Versleutelt en uploadt één bijlage. Geeft een lokale object-URL terug voor de
+// weergave in het gesprek.
+async function sendAttachment(code, bytes, mime, kind, name) {
+  const session = await ensureSession(code);
+  if (!session) { toast("Nog geen sessie"); return null; }
+  if (bytes.length > MAX_UPLOAD) { toast("Te groot (max 8 MB)"); return null; }
+  const key = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, true, ["encrypt", "decrypt"]);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, bytes);
+  const rawKey = new Uint8Array(await crypto.subtle.exportKey("raw", key));
+  const res = await api("/blob", { to: code, data: b64(new Uint8Array(ct)), ttlMs: ttlMs() });
+  if (!res.ok) throw new Error("upload mislukt (" + res.status + ")");
+  const { id } = await res.json();
+  await sendRaw(code, JSON.stringify({
+    t: "media",
+    kind,
+    blobId: id,
+    iv: Array.from(iv),
+    mime,
+    name: (name || "").slice(0, 60),
+    key: b64(rawKey),
+  }));
+  return URL.createObjectURL(new Blob([bytes], { type: mime }));
+}
+
 let recorder = null;
 let recChunks = [];
 async function sendMemo(code, blob, mime) {
-  const session = await ensureSession(code);
-  if (!session) return toast("Nog geen sessie");
   try {
-    const raw = new Uint8Array(await blob.arrayBuffer());
-    const key = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, true, ["encrypt", "decrypt"]);
-    const iv = crypto.getRandomValues(new Uint8Array(12));
-    const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, raw);
-    const rawKey = new Uint8Array(await crypto.subtle.exportKey("raw", key));
-    const km = C.encrypt(session, rawKey);
-    const res = await api("/blob", { to: code, data: b64(new Uint8Array(ct)), ttlMs: ttlMs() });
-    if (!res.ok) return toast("Memo versturen mislukt");
-    const { id } = await res.json();
-    await sendRaw(code, JSON.stringify({
-      t: "memo", blobId: id, iv: Array.from(iv), mime,
-      keyHeader: { dh: b64(km.header.dh), pn: km.header.pn, n: km.header.n }, keyCt: b64(km.ciphertext),
-    }));
-    pushMsg(code, { mine: true, text: "🎙 Spraakbericht", audio: URL.createObjectURL(blob), ts: Date.now(), expiresAt: Date.now() + ttlMs() });
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    const url = await sendAttachment(code, bytes, mime || "audio/mp4", "memo", "");
+    if (!url) return;
+    pushMsg(code, { mine: true, text: "🎙 Spraakbericht", audio: url, ts: Date.now(), expiresAt: Date.now() + ttlMs() });
   } catch (e) {
     toast("Memo mislukt: " + e.message);
   }
@@ -685,12 +723,33 @@ function renderMsgs() {
   for (const m of list) {
     const d = document.createElement("div");
     d.className = "b " + (m.mine ? "me" : "them");
+    const stamp = () => {
+      const s = document.createElement("small");
+      s.textContent = new Date(m.ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+      d.appendChild(s);
+    };
     if (m.audio) {
       const a = document.createElement("audio");
       a.controls = true;
       a.src = m.audio;
       a.style.width = "220px";
       d.appendChild(a);
+      stamp();
+    } else if (m.media && m.media.kind === "image") {
+      const img = document.createElement("img");
+      img.className = "att";
+      img.src = m.media.url;
+      img.alt = "Foto";
+      d.appendChild(img);
+      stamp();
+    } else if (m.media) {
+      const a = document.createElement("a");
+      a.className = "att";
+      a.href = m.media.url;
+      a.download = m.media.name || "bestand";
+      a.textContent = m.media.name || "Bestand";
+      d.appendChild(a);
+      stamp();
     } else {
       d.innerHTML = `${esc(m.text)}<small>${new Date(m.ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</small>`;
     }
@@ -853,9 +912,11 @@ async function tryUnlock(secret) {
   vault = opened.data;
   vkey = opened.key;
   if (opened.legacy) {
-    // Oude PBKDF2-kluis: meteen opnieuw versleutelen met Argon2id.
+    // Oude PBKDF2-kluis: meteen opnieuw versleutelen met Argon2id. De invoervorm
+    // onthouden we, anders toont het lockscherm na een herstart alleen cijfers
+    // terwijl het geheim een wachtwoordzin is.
     vkey = await argonKey(secret, vault.salt);
-    vault.mode = "pin";
+    vault.mode = /^\d{6}$/.test(secret) ? "pin" : "pass";
     await saveVault();
   }
   sessions = {};
@@ -880,14 +941,19 @@ async function tryUnlock(secret) {
 }
 
 function lockNow() {
-  for (const c of Object.values(chats)) for (const m of c.msgs) if (m.audio) URL.revokeObjectURL(m.audio);
+  for (const c of Object.values(chats)) {
+    for (const m of c.msgs) {
+      if (m.audio) URL.revokeObjectURL(m.audio);
+      if (m.media?.url) URL.revokeObjectURL(m.media.url);
+    }
+  }
   chats = {};
   currentChat = null;
   unlocked = false;
   clearInterval(pollTimer);
   pollTimer = null;
   sessions = {};
-  show("lock");
+  showLockScreen();
 }
 
 // ---------- push ----------
@@ -984,13 +1050,49 @@ async function submitSetupPass() {
   await doSetup(v, "pass");
 }
 
-function showPassUnlock() {
-  $("pin")?.classList.add("hidden");
-  $("key")?.classList.add("hidden");
-  $("lockPass")?.classList.remove("hidden");
-  show("lock");
-  setTimeout(() => $("lockPassInput")?.focus(), 80);
+// Het lockscherm kent twee invoervormen. Wie een wachtwoordzin koos moet die
+// kunnen typen; wie een PIN koos houdt het cijferblok. De knop wisselt, zodat je
+// nooit buitengesloten raakt doordat alleen het verkeerde invoerveld te zien is.
+let lockKind = "pin";
+function setLockKind(kind) {
+  lockKind = kind === "pass" ? "pass" : "pin";
+  $("pin")?.classList.toggle("hidden", lockKind !== "pin");
+  $("key")?.classList.toggle("hidden", lockKind !== "pin");
+  $("lockPass")?.classList.toggle("hidden", lockKind !== "pass");
+  const sw = $("lockSwitch");
+  if (sw) sw.textContent = lockKind === "pin" ? "Liever een wachtwoordzin" : "Liever een cijfercode";
+  const note = $("lockNote");
+  if (note)
+    note.textContent = lockKind === "pin"
+      ? "Zero-knowledge · geen account · alleen jouw geheim"
+      : "Typ je wachtwoordzin · zero-knowledge · geen herstel";
+  pinBuffer = "";
+  paintDots("pin", 0);
+  if ($("lockPassInput")) $("lockPassInput").value = "";
+  if (lockKind === "pass") setTimeout(() => $("lockPassInput")?.focus(), 80);
 }
+function showLockScreen() {
+  setLockKind(vault ? (vault.mode === "pass" ? "pass" : "pin") : vaultMode());
+  show("lock");
+}
+on("lockSwitch", () => setLockKind(lockKind === "pin" ? "pass" : "pin"));
+
+// Bij het instellen dezelfde keuze: terug van wachtwoordzin naar cijfercode.
+function showPinSetup() {
+  setupMode = "pin";
+  $("setupPass")?.classList.add("hidden");
+  $("usePassBtn")?.classList.remove("hidden");
+  $("setupPad")?.classList.remove("hidden");
+  $("setupPin")?.classList.remove("hidden");
+  $("setupHint").textContent = "Kies een PIN van 6 cijfers. Zonder deze PIN is er geen toegang — er is geen herstel.";
+  setupStage = "first";
+  setupFirst = "";
+  passStage = "first";
+  passFirst = "";
+  pinBuffer = "";
+  paintDots("setupPin", 0);
+}
+on("usePinBtn", showPinSetup);
 
 async function submitUnlockPass() {
   const v = $("lockPassInput")?.value || "";
@@ -1137,14 +1239,17 @@ on("recBtn", async () => {
   if (!window.MediaRecorder || !navigator.mediaDevices) return toast("Opnemen wordt hier niet ondersteund");
   try {
     const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    const mime = MediaRecorder.isTypeSupported("audio/webm") ? "audio/webm" : "";
+    // iOS neemt op als audio/mp4; Chrome als webm. Kies wat dit toestel kan.
+    const mime = ["audio/mp4", "audio/webm;codecs=opus", "audio/webm"].find((t) => MediaRecorder.isTypeSupported(t)) || "";
     recChunks = [];
     recorder = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined);
     recorder.ondataavailable = (e) => { if (e.data.size) recChunks.push(e.data); };
     recorder.onstop = async () => {
       stream.getTracks().forEach((t) => t.stop());
       $("recBtn")?.classList.remove("on");
-      await sendMemo(currentChat, new Blob(recChunks, { type: mime || "audio/mp4" }), mime || "audio/mp4");
+      const to = currentChat;
+      if (!to) return toast("Open eerst een gesprek");
+      await sendMemo(to, new Blob(recChunks, { type: mime || "audio/mp4" }), mime || "audio/mp4");
     };
     recorder.start();
     $("recBtn")?.classList.add("on");
@@ -1154,13 +1259,73 @@ on("recBtn", async () => {
   }
 });
 
-on("callBtn", () => {
+// ---------- foto's en bestanden ----------
+// Foto's van een telefoon zijn vaak 3–6 MB. Verkleinen houdt versturen snel en
+// binnen de limiet; originele bestanden gaan ongewijzigd als dat kan.
+async function shrinkImage(file) {
+  if (!file.type.startsWith("image/") || file.size <= 1.5 * 1024 * 1024) return null;
+  try {
+    const bitmap = await createImageBitmap(file);
+    const scale = Math.min(1, 1600 / Math.max(bitmap.width, bitmap.height));
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.round(bitmap.width * scale);
+    canvas.height = Math.round(bitmap.height * scale);
+    canvas.getContext("2d").drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    const blob = await new Promise((res) => canvas.toBlob(res, "image/jpeg", 0.82));
+    if (!blob) return null;
+    return new File([blob], (file.name || "foto").replace(/\.[^.]+$/, "") + ".jpg", { type: "image/jpeg" });
+  } catch (_) {
+    return null;
+  }
+}
+
+on("attachBtn", () => $("fileInput")?.click());
+$("fileInput")?.addEventListener("change", async (e) => {
+  const input = e.target;
+  const original = input.files?.[0];
+  if (!original || !currentChat) return;
+  const to = currentChat;
+  input.value = "";
+  try {
+    const file = (await shrinkImage(original)) || original;
+    if (file.size > MAX_UPLOAD) return toast("Dit bestand is te groot (max 8 MB).");
+    toast("Versleutelen en versturen…");
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const kind = file.type.startsWith("image/") ? "image" : file.type.startsWith("audio/") ? "memo" : "file";
+    const url = await sendAttachment(to, bytes, file.type || "application/octet-stream", kind, file.name || "");
+    if (!url) return;
+    const label = kind === "image" ? "📷 Foto" : kind === "memo" ? "🎙 Audio" : "📎 " + (file.name || "Bestand");
+    pushMsg(to, {
+      mine: true,
+      text: label,
+      ts: Date.now(),
+      expiresAt: Date.now() + ttlMs(),
+      ...(kind === "memo" ? { audio: url } : { media: { kind, url, mime: file.type, name: file.name } }),
+    });
+    toast("Verstuurd — versleuteld");
+  } catch (err) {
+    toast("Versturen mislukt: " + err.message);
+  }
+});
+
+function startCall(video) {
   if (!currentChat) return;
   $("callName").textContent = nameOf(currentChat);
   $("callAv").textContent = nameOf(currentChat).slice(0, 1).toUpperCase();
-  $("callStatus").textContent = "verbinden…";
+  $("callStatus").textContent = video ? "videobellen…" : "bellen…";
+  if ($("callSecs")) $("callSecs").textContent = "";
+  $("camBtn")?.classList.toggle("on", false);
+  window.ObscuraCall?.ui?.(video);
   show("call");
-  window.ObscuraCall?.start(currentChat);
+  window.ObscuraCall?.start(currentChat, video);
+}
+on("callBtn", () => startCall(false));
+on("videoBtn", () => startCall(true));
+on("camBtn", () => {
+  const cam = window.ObscuraCall?.toggleCamera?.();
+  if (cam === null || cam === undefined) return toast("Geen camera in dit gesprek");
+  $("camBtn")?.classList.toggle("on", !cam);
+  toast(cam ? "Camera aan" : "Camera uit");
 });
 on("endBtn", () => {
   window.ObscuraCall?.stop();
@@ -1298,6 +1463,5 @@ window.ObscuraApp = {
     if (pendingAdd) toast("Stel eerst een PIN of wachtwoordzin in — daarna wordt het contact toegevoegd.");
     return;
   }
-  if (vaultMode() === "pass") showPassUnlock();
-  else show("lock");
+  showLockScreen();
 })();

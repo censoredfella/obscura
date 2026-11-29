@@ -14,7 +14,9 @@ import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { BUCKET } from "./wire.js";
 
 const MAX_JSON = 64 * 1024;
-const MAX_BLOB = 4 * 1024 * 1024;
+// Foto's en memo's gaan versleuteld als base64 door /blob. Base64 maakt ~33%
+// groter, dus de limiet moet ruim boven de clientlimiet (8 MB) liggen.
+const MAX_BLOB = 12 * 1024 * 1024;
 const DAY = 24 * 3600_000;
 
 export interface UserRec {

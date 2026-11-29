@@ -218,6 +218,31 @@ test("push testen kan alleen met een abonnement", async (t) => {
   assert.equal(tested, 1);
 });
 
+test("versleutelde bijlagen zijn eenmalig en alleen voor de ontvanger", async (t) => {
+  const r = await start();
+  t.after(() => r.close());
+  await register(r.base, "alice1", KEY_A);
+  await register(r.base, "bobby1", KEY_B);
+
+  const data = Buffer.from("versleutelde inhoud").toString("base64");
+  const up = await fetch(`${r.base}/blob`, {
+    method: "POST",
+    headers: head(KEY_A),
+    body: JSON.stringify({ to: "bobby1", data }),
+  });
+  assert.equal(up.status, 200);
+  const { id } = await up.json();
+
+  const afzender = await fetch(`${r.base}/blob?id=${id}`, { headers: head(KEY_A) });
+  assert.equal(afzender.status, 404, "de afzender kan de bijlage niet ophalen");
+
+  const got = await (await fetch(`${r.base}/blob?id=${id}`, { headers: head(KEY_B) })).json();
+  assert.equal(got.data, data);
+
+  const again = await fetch(`${r.base}/blob?id=${id}`, { headers: head(KEY_B) });
+  assert.equal(again.status, 404, "na een keer ophalen is de bijlage weg");
+});
+
 test("onbekende ontvanger wordt niet geaccepteerd", async (t) => {
   const r = await start();
   t.after(() => r.close());

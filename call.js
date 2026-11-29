@@ -1,8 +1,10 @@
-// Audio-gesprek (WebRTC, DTLS-SRTP) tussen twee toestellen.
+// Audio- en videogesprekken (WebRTC, DTLS-SRTP) tussen twee toestellen.
 //
-// Signalering loopt via de relay (/signal) en is ondertekend met de identiteit
-// van de beller, zodat niemand zich als een contact kan voordoen. De relay ziet
-// alleen SDP/ICE; het geluid gaat end-to-end versleuteld via DTLS-SRTP.
+// Signalering loopt via de relay (/signal) en elk signaal is ondertekend met de
+// identiteit van de afzender. Daardoor is de SDP — inclusief de DTLS-
+// vingerafdrukken van beide kanten — end-to-end geauthenticeerd: de relay kan
+// zich er niet tussen zetten zonder dat de handtekening klopt. Het geluid en
+// beeld gaan versleuteld via DTLS-SRTP.
 // ICE-servers (STUN + TURN) komen van /turn, zodat bellen ook tussen
 // verschillende netwerken werkt.
 (function () {
@@ -12,13 +14,19 @@
   let pending = null; // inkomend aanbod dat wacht op accepteren
   let ringing = null;
   let muted = false;
+  let camOn = true;
+  let wantVideo = false;
   let seen = new Set();
   let timer = null;
   let callTimeout = null;
-  let remoteAudio = null;
+  let secsTimer = null;
+  let startedAt = 0;
   // Kandidaten die aankomen voordat de remote description er is, bewaren we:
   // addIceCandidate faalt anders en het gesprek komt niet op gang.
   const iceQueue = [];
+
+  const rv = () => document.getElementById("remoteVid");
+  const lv = () => document.getElementById("localVid");
 
   async function flushIce() {
     while (iceQueue.length) {
@@ -33,6 +41,52 @@
     const el = document.getElementById("callStatus");
     if (el) el.textContent = t;
   };
+
+  // ---------- scherm ----------
+  // Video is een laag over het hele scherm; bij een audiogesprek blijft het
+  // avatar-scherm staan. Het remote-element speelt altijd (ook verborgen), want
+  // daar komt het geluid vandaan.
+  function prepareCallUI(video) {
+    const screen = document.getElementById("call");
+    if (!screen) return;
+    screen.classList.toggle("video", !!video);
+    document.getElementById("callAv")?.classList.toggle("hidden", !!video);
+    document.getElementById("camBtn")?.classList.toggle("hidden", !video);
+    rv()?.classList.toggle("hidden", !video);
+    lv()?.classList.toggle("hidden", !video);
+    if (!video) {
+      const l = lv();
+      if (l) l.srcObject = null;
+    }
+  }
+
+  function attachLocal() {
+    const l = lv();
+    if (!l || !localStream) return;
+    l.srcObject = localStream;
+    l.play?.().catch(() => {});
+  }
+
+  function secs(n) {
+    const m = Math.floor(n / 60);
+    const s = n % 60;
+    return m + ":" + String(s).padStart(2, "0");
+  }
+  function startSecs() {
+    stopSecs();
+    startedAt = Date.now();
+    const el = document.getElementById("callSecs");
+    if (el) el.textContent = "0:00";
+    secsTimer = setInterval(() => {
+      if (el) el.textContent = secs(Math.floor((Date.now() - startedAt) / 1000));
+    }, 1000);
+  }
+  function stopSecs() {
+    clearInterval(secsTimer);
+    secsTimer = null;
+    const el = document.getElementById("callSecs");
+    if (el) el.textContent = "";
+  }
 
   // ICE-servers, en of er een echte TURN is. Zonder TURN kan relay-only niet en
   // dan is je IP-adres zichtbaar voor de ander — dat zeggen we dan eerlijk.
@@ -57,31 +111,50 @@
       // /signal met 400 en komt er nooit een aanbod aan — bellen werkt dan niet.
       const data = JSON.stringify({ from: A().code, payload, sig: A().signSignal(payload) });
       const isHello = payload?.t === "hello";
+      const isOffer = payload?.t === "offer";
       // `call`/`push` laten de relay een melding sturen, zodat de telefoon ook
       // overgaat (of het verzoek toont) als de app dicht is. Een verzoek mag
       // dagen blijven liggen; belsignalen leven kort.
       const res = await A().api("/signal", {
         to: peer,
         data,
-        call: payload?.t === "offer",
+        call: isOffer,
         push: isHello,
         ttlMs: isHello ? 7 * 24 * 3600 * 1000 : undefined,
       });
+      if (res.status === 404 && isOffer) return setStatus("de ander is niet bereikbaar (app nog nooit geopend)");
       if (!res.ok && payload?.t !== "ice" && !isHello) setStatus("signaal mislukt (" + res.status + ")");
     } catch (_) {}
   }
 
-  async function ensurePC() {
+  async function ensurePC(video) {
     if (pc) return pc;
-    // Eerst de microfoon: iOS/Safari geeft die toestemming alleen direct na de
-    // tik, en een netwerk-await daarvoor kan die gelegenheid laten verlopen.
+    wantVideo = !!video;
+    // Eerst microfoon en camera: iOS/Safari geeft die toestemming alleen direct
+    // na de tik, en een netwerk-await daarvoor kan die gelegenheid laten verlopen.
     try {
       localStream = await navigator.mediaDevices.getUserMedia({
         audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+        ...(wantVideo ? { video: { facingMode: "user", width: { ideal: 1280 }, height: { ideal: 720 } } } : {}),
       });
     } catch (e) {
-      setStatus("geen microfoon: " + e.message);
-      throw e;
+      if (wantVideo) {
+        // Wel videobellen, maar geen camera: dan alleen geluid — en dat zeggen.
+        try {
+          localStream = await navigator.mediaDevices.getUserMedia({
+            audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+          });
+          wantVideo = false;
+          prepareCallUI(false);
+          A()?.toast?.("Geen camera — dit wordt een gesprek met alleen geluid");
+        } catch (e2) {
+          setStatus("geen microfoon: " + e2.message);
+          throw e2;
+        }
+      } else {
+        setStatus("geen microfoon: " + e.message);
+        throw e;
+      }
     }
     const turn = await turnInfo();
     pc = new RTCPeerConnection({
@@ -95,20 +168,19 @@
     });
     if (!turn.own) setStatus("verbinden… (je IP-adres is zichtbaar voor de ander)");
     localStream.getTracks().forEach((t) => pc.addTrack(t, localStream));
+    attachLocal();
     pc.onicecandidate = (e) => { if (e.candidate) send({ t: "ice", candidate: e.candidate }); };
     pc.ontrack = (e) => {
-      if (!remoteAudio) {
-        // Een video-element met playsinline laat iOS het gesprek via de
-        // luidspreker afspelen; een audio-element kiest vaak de oortelefoon.
-        remoteAudio = document.createElement("video");
-        remoteAudio.autoplay = true;
-        remoteAudio.setAttribute("playsinline", "");
-        remoteAudio.playsInline = true;
-        remoteAudio.style.display = "none";
-        document.body.appendChild(remoteAudio);
+      const remote = rv();
+      if (!remote) return;
+      // Een video-element met playsinline laat iOS het gesprek via de
+      // luidspreker afspelen; een audio-element kiest vaak de oortelefoon.
+      if (remote.srcObject !== e.streams[0]) remote.srcObject = e.streams[0];
+      remote.play().catch(() => {});
+      if (e.track?.kind === "video") {
+        prepareCallUI(true);
+        remote.classList.remove("hidden");
       }
-      remoteAudio.srcObject = e.streams[0];
-      remoteAudio.play().catch(() => {});
     };
     pc.onconnectionstatechange = () => {
       if (!pc) return;
@@ -117,7 +189,8 @@
         setStatus("🔒 verbonden (DTLS-SRTP)");
         clearTimeout(callTimeout);
         stopRing();
-        remoteAudio?.play?.().catch(() => {});
+        startSecs();
+        rv()?.play?.().catch(() => {});
       } else if (state === "failed") setStatus("verbinding mislukt — probeer opnieuw");
       else if (state === "disconnected") setStatus("verbinding weg");
     };
@@ -151,15 +224,19 @@
     }
   }
 
-  function showIncoming(from) {
+  function showIncoming(from, video) {
     const name = document.getElementById("incomingName");
     if (name) name.textContent = A().name(from);
+    const kind = document.getElementById("incomingKind");
+    if (kind) kind.textContent = video ? "Inkomend videogesprek · 🔒 DTLS-SRTP" : "Inkomend gesprek · 🔒 DTLS-SRTP";
+    const accept = document.getElementById("acceptBtn");
+    if (accept) accept.textContent = video ? "📹" : "📞";
     document.getElementById("incomingEnded")?.classList.add("hidden");
-    document.getElementById("acceptBtn")?.classList.remove("hidden");
+    accept?.classList.remove("hidden");
     // Als eigen scherm, niet als overlay: de opneemknop is dan altijd in beeld.
     A()?.show?.("incoming");
     ringtone();
-    if (window.ObscuraApp?.toast) A().toast("Inkomend gesprek van " + A().name(from));
+    if (window.ObscuraApp?.toast) A().toast((video ? "Inkomend videogesprek van " : "Inkomend gesprek van ") + A().name(from));
   }
 
   function showEnded(reason) {
@@ -180,8 +257,8 @@
         await flushIce();
         return;
       }
-      pending = { from, sdp: m.sdp };
-      showIncoming(from);
+      pending = { from, sdp: m.sdp, video: m.video === true };
+      showIncoming(from, pending.video);
       return;
     }
     if (m.t === "answer" && pc && currentPeer === from) {
@@ -243,30 +320,41 @@
   function end(sendBye = true) {
     if (sendBye && currentPeer) send({ t: "bye" });
     clearTimeout(callTimeout);
+    stopSecs();
     try { if (pc) pc.close(); } catch (_) {}
     pc = null;
     try { localStream?.getTracks().forEach((t) => t.stop()); } catch (_) {}
     localStream = null;
     muted = false;
+    camOn = true;
     pending = null;
     currentPeer = null;
     iceQueue.length = 0;
-    if (remoteAudio) { try { remoteAudio.srcObject = null; } catch (_) {} }
+    for (const el of [rv(), lv()]) {
+      if (!el) continue;
+      try { el.srcObject = null; } catch (_) {}
+    }
+    prepareCallUI(false);
     stopRing();
     setStatus("🔒 ended");
     A()?.show?.("chats");
   }
 
   window.ObscuraCall = {
-    async start(code) {
+    // Zet het bel-scherm klaar (video of alleen geluid) voordat het start.
+    ui(video) {
+      prepareCallUI(!!video);
+    },
+    async start(code, video) {
       if (!A()?.isContact(code)) return A()?.toast?.("Onbekend contact");
       currentPeer = code;
+      wantVideo = !!video;
       setStatus("bellen…");
       try {
-        await ensurePC();
-        const offer = await pc.createOffer({ offerToReceiveAudio: true });
+        await ensurePC(wantVideo);
+        const offer = await pc.createOffer({ offerToReceiveAudio: true, offerToReceiveVideo: wantVideo });
         await pc.setLocalDescription(offer);
-        await send({ t: "offer", sdp: pc.localDescription });
+        await send({ t: "offer", sdp: pc.localDescription, video: wantVideo });
         callTimeout = setTimeout(() => {
           if (pc && pc.connectionState !== "connected") {
             setStatus("geen antwoord");
@@ -279,15 +367,16 @@
     },
     async accept() {
       if (!pending) return;
-      const { from, sdp } = pending;
+      const { from, sdp, video } = pending;
       currentPeer = from;
       pending = null;
       stopRing();
-      A()?.show?.("call");
+      prepareCallUI(!!video);
       const name = document.getElementById("callName");
       if (name) name.textContent = A().name(from);
+      A()?.show?.("call");
       try {
-        await ensurePC();
+        await ensurePC(!!video);
         await pc.setRemoteDescription(sdp);
         await flushIce();
         const answer = await pc.createAnswer();
@@ -321,6 +410,15 @@
       muted = !muted;
       localStream?.getAudioTracks().forEach((t) => (t.enabled = !muted));
       return muted;
+    },
+    // Camera aan/uit tijdens een videogesprek (track blijft bestaan).
+    toggleCamera() {
+      const track = localStream?.getVideoTracks()[0];
+      if (!track) return null;
+      camOn = !camOn;
+      track.enabled = camOn;
+      lv()?.classList.toggle("hidden", !camOn || !wantVideo);
+      return camOn;
     },
   };
 
