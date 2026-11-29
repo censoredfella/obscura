@@ -432,8 +432,27 @@ function contactFromPayload(obj) {
   if (!C.verifyPrekeyBundle(bundle, unb64(obj.sigPub))) return null; // handtekening klopt niet
   return { code: obj.code, id: obj.id, spk: obj.spk, opk: obj.opk, sig: obj.sig, sigPub: obj.sigPub, name: obj.name || "" };
 }
+// De scanner en de Camera-app geven een link terug (…/#add=OB2:…), geen code.
+// Ook geplakte tekst kan uitleg of regeleinden bevatten. Haal de code eruit.
+function extractCode(raw) {
+  let text = String(raw || "").trim();
+  if (!text) return "";
+  const link = text.match(/#add=([^#&\s]+)/) || text.match(/[?&]add=([^#&\s]+)/);
+  if (link) {
+    try { text = decodeURIComponent(link[1]); } catch (_) { text = link[1]; }
+  }
+  // Regeleinden en spaties die bij het plakken of delen zijn meegekomen.
+  text = text.replace(/\s+/g, "");
+  const at = text.search(/OB[12]:/);
+  if (at >= 0) {
+    const code = text.slice(at).match(/^OB[12]:[A-Za-z0-9_-]+/);
+    return code ? code[0] : text.slice(at);
+  }
+  return text;
+}
+
 async function addContact(raw) {
-  const text = (raw || "").trim();
+  const text = extractCode(raw);
   if (!text) return toast("Voer een code in.");
   let obj = null;
   if (text.startsWith("OB1:") || text.startsWith("OB2:")) {
@@ -442,7 +461,9 @@ async function addContact(raw) {
   } else {
     // korte code: alleen bruikbaar als die persoon nu geregistreerd is
     const res = await fetch("/pubkey?userId=" + encodeURIComponent(text));
-    if (!res.ok) return toast("Onbekende code. Vraag de volledige OB1-code of QR.");
+    if (!res.ok) {
+      return toast("Dit is geen volledige code. Scan de QR met ‘Scan QR-code’ of plak de hele code (begint met OB2:).");
+    }
     const j = await res.json();
     try { obj = { v: 1, code: j.userId, id: j.pubkey, ...JSON.parse(j.bundle) }; } catch (_) { return toast("Deze code heeft geen geldige sleutel."); }
   }
