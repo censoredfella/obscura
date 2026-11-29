@@ -47,7 +47,13 @@ window.addEventListener("unhandledrejection", (e) => toast("Fout: " + ((e.reason
 
 // ---------- staat ----------
 let vault = null; // { identity, sigPub, code, access, bundle, contacts, duress, ttlH, autoLock, notif, cursor, sessions }
-let vkey = null; // AES-sleutel uit de PIN
+// v4-kluis: één random datumsleutel (DEK) versleutelt alles. Die DEK wordt
+// verpakt met de Argon2id-sleutel van je PIN/wachtwoordzin en, als je Face ID
+// aanzet, met de PRF-uitvoer van je passkey. Geen van beide geheimen staat op
+// het toestel; zonder gezicht of code is de DEK niet te openen.
+let dekRaw = null;
+let dekKey = null;
+let wraps = { pin: null, face: null };
 let sessions = {}; // code -> live sessie
 let chats = {}; // code -> { msgs: [{ mine, text, ts, expiresAt }] }
 let unlocked = false;
@@ -91,13 +97,38 @@ async function argonKey(secret, saltB64) {
 }
 const digest = async (str) => new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(str)));
 
-async function saveVault() {
-  if (!vault || !vkey) return;
+const AAD_PIN = enc.encode("obscura-dek-pin-v1");
+const AAD_FACE = enc.encode("obscura-dek-face-v1");
+
+async function importDek(raw) {
+  return crypto.subtle.importKey("raw", raw, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+}
+async function wrapDek(key, raw, aad) {
   const iv = crypto.getRandomValues(new Uint8Array(12));
-  const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, vkey, enc.encode(JSON.stringify(vault)));
+  const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: aad }, key, raw);
+  return { iv: b64(iv), ct: b64(new Uint8Array(ct)) };
+}
+async function unwrapDek(key, box, aad) {
+  const pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv: unb64(box.iv), additionalData: aad }, key, unb64(box.ct));
+  return new Uint8Array(pt);
+}
+
+async function saveVault() {
+  if (!vault || !dekKey || !wraps.pin) return;
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, dekKey, enc.encode(JSON.stringify(vault)));
   localStorage.setItem(
     STORE,
-    JSON.stringify({ v: 3, kdf: "argon2id", mode: vault.mode || "pin", salt: vault.salt, iv: b64(iv), ct: b64(new Uint8Array(ct)) }),
+    JSON.stringify({
+      v: 4,
+      kdf: "argon2id",
+      mode: vault.mode || "pin",
+      salt: vault.salt,
+      pin: wraps.pin,
+      face: wraps.face || null,
+      iv: b64(iv),
+      ct: b64(new Uint8Array(ct)),
+    }),
   );
   localStorage.removeItem(STORE_LEGACY);
 }
@@ -111,15 +142,37 @@ function vaultMode() {
     return "pin";
   }
 }
+function vaultBox() {
+  try {
+    return JSON.parse(localStorage.getItem(STORE) || "null");
+  } catch (_) {
+    return null;
+  }
+}
+function hasFaceId() {
+  const box = vaultBox();
+  return Boolean(box && box.v === 4 && box.face && box.face.id);
+}
+
 async function openVault(secret) {
   const raw = localStorage.getItem(STORE);
   if (raw) {
     const box = JSON.parse(raw);
+    if (box.v === 4) {
+      const pinKey = await argonKey(secret, box.salt);
+      const rawDek = await unwrapDek(pinKey, box.pin, AAD_PIN);
+      const key = await importDek(rawDek);
+      const pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv: unb64(box.iv) }, key, unb64(box.ct));
+      const data = JSON.parse(dec.decode(pt));
+      data.salt = box.salt;
+      return { data, dekRaw: rawDek, dekKey: key, wraps: { pin: box.pin, face: box.face || null }, legacy: false };
+    }
+    // v3: de kluis zelf is met de Argon2id-sleutel versleuteld.
     const key = await argonKey(secret, box.salt);
     const pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv: unb64(box.iv) }, key, unb64(box.ct));
     const data = JSON.parse(dec.decode(pt));
     data.salt = box.salt;
-    return { data, key, legacy: false };
+    return migrateToDek(data, box.salt, secret);
   }
   const old = localStorage.getItem(STORE_LEGACY);
   if (old) {
@@ -128,9 +181,148 @@ async function openVault(secret) {
     const pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv: unb64(box.iv) }, key, unb64(box.ct));
     const data = JSON.parse(dec.decode(pt));
     data.salt = box.salt;
-    return { data, key, legacy: true };
+    return migrateToDek(data, box.salt, secret);
   }
   return null;
+}
+
+// v2/v3 → v4: nieuwe DEK, verpakt met de sleutel die we nu al hebben. De PIN of
+// wachtwoordzin blijft dus werken; er verandert niets aan wat je typt.
+async function migrateToDek(data, salt, secret) {
+  // Altijd opnieuw met Argon2id verpakken, ook als de oude kluis nog PBKDF2 was.
+  const pinKey = await argonKey(secret, salt);
+  const rawDek = crypto.getRandomValues(new Uint8Array(32));
+  return {
+    data,
+    dekRaw: rawDek,
+    dekKey: await importDek(rawDek),
+    wraps: { pin: await wrapDek(pinKey, rawDek, AAD_PIN), face: null },
+    legacy: true,
+  };
+}
+
+// ---------- Face ID (WebAuthn PRF) ----------
+// De PRF-uitvoer van de passkey is 32 bytes en dient direct als AES-256-sleutel
+// voor de face-wrap. Zonder gezicht komt die sleutel er niet, dus opent de kluis
+// niet. De PIN blijft altijd werken als Face ID niet kan (ander toestel, bril,
+// passkey weg).
+function faceAvailable() {
+  return Boolean(window.PublicKeyCredential && navigator.credentials?.get);
+}
+
+async function unlockWithFace(quiet = false) {
+  const box = vaultBox();
+  if (!box?.face?.id) {
+    if (!quiet) toast("Face ID is niet ingesteld. Zet het aan in Instellingen.");
+    return false;
+  }
+  if (!faceAvailable()) {
+    if (!quiet) toast("Face ID wordt hier niet ondersteund (iOS 18.4 of nieuwer, in de app op het beginscherm).");
+    return false;
+  }
+  try {
+    const salt = unb64(box.face.salt);
+    const cred = await navigator.credentials.get({
+      publicKey: {
+        challenge: crypto.getRandomValues(new Uint8Array(32)),
+        rpId: location.hostname,
+        allowCredentials: [{ type: "public-key", id: unb64u(box.face.id), transports: ["internal"] }],
+        userVerification: "required",
+        timeout: 60000,
+        extensions: { prf: { eval: { first: salt } } },
+      },
+    });
+    const out = cred?.getClientExtensionResults?.()?.prf?.results?.first;
+    if (!out) throw new Error("PRF niet ondersteund");
+    const key = await crypto.subtle.importKey("raw", new Uint8Array(out), { name: "AES-GCM" }, false, ["decrypt"]);
+    const rawDek = await unwrapDek(key, box.face, AAD_FACE);
+    const newDekKey = await importDek(rawDek);
+    const pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv: unb64(box.iv) }, newDekKey, unb64(box.ct));
+    const data = JSON.parse(dec.decode(pt));
+    data.salt = box.salt;
+    vault = data;
+    dekRaw = rawDek;
+    dekKey = newDekKey;
+    wraps = { pin: box.pin, face: box.face };
+    localStorage.setItem(ATTEMPTS, "0");
+    await afterUnlock();
+    toast("Ontgrendeld met Face ID");
+    return true;
+  } catch (e) {
+    const name = e?.name || "";
+    if (!quiet) {
+      if (name === "NotAllowedError") toast("Face ID geannuleerd — gebruik je " + (vaultMode() === "pass" ? "wachtwoordzin" : "cijfercode") + ".");
+      else toast("Face ID: " + (e?.message || name));
+    }
+    return false;
+  }
+}
+
+async function enableFaceId() {
+  if (!unlocked || !dekRaw) return toast("Ontgrendel eerst de app.");
+  if (!faceAvailable()) return toast("Face ID wordt hier niet ondersteund: iOS 18.4+ en Obscura op het beginscherm.");
+  try {
+    if (window.PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable) {
+      const ok = await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable();
+      if (!ok) return toast("Dit toestel heeft geen Face ID of Touch ID.");
+    }
+    const salt = crypto.getRandomValues(new Uint8Array(32));
+    const cred = await navigator.credentials.create({
+      publicKey: {
+        challenge: crypto.getRandomValues(new Uint8Array(32)),
+        rp: { id: location.hostname, name: "Obscura" },
+        user: { id: crypto.getRandomValues(new Uint8Array(16)), name: vault.code, displayName: "Obscura" },
+        pubKeyCredParams: [{ type: "public-key", alg: -7 }, { type: "public-key", alg: -257 }],
+        authenticatorSelection: {
+          authenticatorAttachment: "platform",
+          userVerification: "required",
+          residentKey: "required",
+          requireResidentKey: true,
+        },
+        timeout: 60000,
+        attestation: "none",
+        extensions: { prf: { eval: { first: salt } } },
+      },
+    });
+    // Bij het aanmaken komt de PRF-uitvoer meestal nog niet mee; één keer
+    // ontgrendelen met de nieuwe passkey levert hem wel.
+    let out = cred?.getClientExtensionResults?.()?.prf?.results?.first;
+    if (!out) {
+      const got = await navigator.credentials.get({
+        publicKey: {
+          challenge: crypto.getRandomValues(new Uint8Array(32)),
+          rpId: location.hostname,
+          allowCredentials: [{ type: "public-key", id: cred.rawId, transports: ["internal"] }],
+          userVerification: "required",
+          timeout: 60000,
+          extensions: { prf: { eval: { first: salt } } },
+        },
+      });
+      out = got?.getClientExtensionResults?.()?.prf?.results?.first;
+    }
+    if (!out) throw new Error("PRF niet ondersteund op dit toestel");
+    const key = await crypto.subtle.importKey("raw", new Uint8Array(out), { name: "AES-GCM" }, false, ["encrypt"]);
+    wraps.face = {
+      id: b64u(new Uint8Array(cred.rawId)),
+      salt: b64(salt),
+      ...(await wrapDek(key, dekRaw, AAD_FACE)),
+    };
+    await saveVault();
+    showLockScreenBtn();
+    renderSettings();
+    toast("Face ID ingesteld — ontgrendel vanaf nu met je gezicht");
+  } catch (e) {
+    const name = e?.name || "";
+    toast(name === "NotAllowedError" ? "Face ID instellen geannuleerd." : "Face ID instellen mislukt: " + (e?.message || name));
+  }
+}
+
+async function disableFaceId() {
+  wraps.face = null;
+  await saveVault();
+  showLockScreenBtn();
+  renderSettings();
+  toast("Face ID uit — je " + (vault?.mode === "pass" ? "wachtwoordzin" : "cijfercode") + " blijft werken");
 }
 function persistSession(code) {
   if (!vault || !sessions[code]) return;
@@ -160,7 +352,9 @@ async function wipeLocal() {
     await Promise.all(regs.map((r) => r.unregister()));
   } catch (_) {}
   vault = null;
-  vkey = null;
+  dekRaw = null;
+  dekKey = null;
+  wraps = { pin: null, face: null };
   sessions = {};
   chats = {};
   unlocked = false;
@@ -784,6 +978,35 @@ function renderSettings() {
   if (ps) ps.textContent = localStorage.getItem("obscura.panic") ? "Ingesteld · wist direct, zonder decoy" : "Niet ingesteld · wist direct, zonder decoy";
   const fp = $("myFingerprint");
   if (fp) fp.textContent = (vault.fingerprint || "").replace(/(.{4})/g, "$1 ").trim() || "—";
+  const fs = $("faceState");
+  if (fs)
+    fs.textContent = hasFaceId()
+      ? "Aan · ontgrendel met je gezicht, je code blijft reserve"
+      : faceAvailable()
+        ? "Uit · ontgrendel met je gezicht in plaats van je code"
+        : "Niet beschikbaar · iOS 18.4+ en de app op het beginscherm";
+  const fb = $("faceSetBtn");
+  if (fb) fb.textContent = hasFaceId() ? "Uitzetten" : "Instellen";
+  void refreshPushState();
+}
+
+// Laat eerlijk zien of push écht kan: toestemming, abonnement en de schakelaar.
+async function refreshPushState() {
+  const el = $("pushState");
+  if (!el) return;
+  let sub = null;
+  try {
+    const reg = await navigator.serviceWorker?.getRegistration();
+    sub = await reg?.pushManager?.getSubscription();
+  } catch (_) {}
+  const perm = "Notification" in window ? Notification.permission : "onbekend";
+  const on = Boolean(vault?.notif);
+  el.textContent = [
+    on ? "schakelaar aan" : "schakelaar uit",
+    "iOS: " + (perm === "granted" ? "toegestaan" : perm),
+    sub ? "abonnement actief" : "geen abonnement",
+  ].join(" · ");
+  el.style.color = on && perm === "granted" && sub ? "var(--acc)" : "var(--mut)";
 }
 
 // ---------- PIN ----------
@@ -817,7 +1040,10 @@ let pendingAdd = null; // contact uit een QR-link (#add=…), na het ontgrendele
 async function doSetup(secret, mode = "pin") {
   const salt = randB64(16);
   // Argon2id duurt bewust even (~200-400 ms): dat is de prijs per raadpoging.
-  vkey = await argonKey(secret, salt);
+  const pinKey = await argonKey(secret, salt);
+  dekRaw = crypto.getRandomValues(new Uint8Array(32));
+  dekKey = await importDek(dekRaw);
+  wraps = { pin: await wrapDek(pinKey, dekRaw, AAD_PIN), face: null };
   const id = C.generateKeyPair();
   const bundle = C.buildPrekeyBundle(id);
   const sigPub = C.signingPublicKey(id);
@@ -851,6 +1077,7 @@ async function doSetup(secret, mode = "pin") {
   schedulePrune();
   show("chats");
   toast("Klaar. Deel je code via ✎ → Contact toevoegen.");
+  if (faceAvailable()) setTimeout(() => toast("Zet Face ID aan in Instellingen — dan ontgrendel je met je gezicht."), 3600);
   if (pendingAdd) {
     const p = pendingAdd;
     pendingAdd = null;
@@ -910,15 +1137,21 @@ async function tryUnlock(secret) {
   }
   localStorage.setItem(ATTEMPTS, "0");
   vault = opened.data;
-  vkey = opened.key;
+  dekRaw = opened.dekRaw;
+  dekKey = opened.dekKey;
+  wraps = opened.wraps;
   if (opened.legacy) {
-    // Oude PBKDF2-kluis: meteen opnieuw versleutelen met Argon2id. De invoervorm
-    // onthouden we, anders toont het lockscherm na een herstart alleen cijfers
-    // terwijl het geheim een wachtwoordzin is.
-    vkey = await argonKey(secret, vault.salt);
+    // v2/v3 → v4. De invoervorm onthouden we, anders toont het lockscherm na
+    // een herstart alleen cijfers terwijl het geheim een wachtwoordzin is.
     vault.mode = /^\d{6}$/.test(secret) ? "pin" : "pass";
     await saveVault();
   }
+  await afterUnlock();
+}
+
+// Gedeeld door PIN, wachtwoordzin en Face ID: na het openen van de kluis is dit
+// het enige dat nog moet gebeuren.
+async function afterUnlock() {
   sessions = {};
   for (const [code, blob] of Object.entries(vault.sessions || {})) {
     try { sessions[code] = C.importSession(blob); } catch (_) {}
@@ -931,6 +1164,14 @@ async function tryUnlock(secret) {
   startPoll();
   schedulePrune();
   if (vault.notif) subscribePush();
+  // Eén keer per sessie zeggen dat meldingen uit staan; anders blijft de app
+  // stil terwijl er berichten binnenkomen.
+  try {
+    if (!vault.notif && !sessionStorage.getItem("obscura.notifHint")) {
+      sessionStorage.setItem("obscura.notifHint", "1");
+      setTimeout(() => toast("Meldingen staan uit. Zet ze aan in Instellingen om berichten te krijgen als de app dicht is."), 1500);
+    }
+  } catch (_) {}
   show("chats");
   if (pendingAdd) {
     const p = pendingAdd;
@@ -953,6 +1194,10 @@ function lockNow() {
   clearInterval(pollTimer);
   pollTimer = null;
   sessions = {};
+  // Ook de sleutels uit het geheugen: een vergrendelde app heeft ze niet nodig.
+  vault = null;
+  dekRaw = null;
+  dekKey = null;
   showLockScreen();
 }
 
@@ -1071,11 +1316,26 @@ function setLockKind(kind) {
   if ($("lockPassInput")) $("lockPassInput").value = "";
   if (lockKind === "pass") setTimeout(() => $("lockPassInput")?.focus(), 80);
 }
+function showLockScreenBtn() {
+  const b = $("faceBtn");
+  if (b) b.classList.toggle("hidden", !hasFaceId());
+}
 function showLockScreen() {
   setLockKind(vault ? (vault.mode === "pass" ? "pass" : "pin") : vaultMode());
   show("lock");
+  showLockScreenBtn();
+  // Face ID meteen proberen. iOS mag daar om een tik op de knop vragen; dan
+  // blijft de knop gewoon staan en werkt je code ook.
+  if (hasFaceId()) {
+    clearTimeout(showLockScreen._t);
+    showLockScreen._t = setTimeout(() => {
+      if (!unlocked && hasFaceId()) unlockWithFace(true);
+    }, 450);
+  }
 }
 on("lockSwitch", () => setLockKind(lockKind === "pin" ? "pass" : "pin"));
+on("faceBtn", () => unlockWithFace());
+on("faceSetBtn", () => (hasFaceId() ? disableFaceId() : enableFaceId()));
 
 // Bij het instellen dezelfde keuze: terug van wachtwoordzin naar cijfercode.
 function showPinSetup() {
@@ -1143,6 +1403,7 @@ $("lockPassInput")?.addEventListener("keydown", (e) => {
 document.querySelectorAll("[data-tabs] button").forEach((b) => (b.onclick = () => show(b.dataset.tab)));
 document.addEventListener("visibilitychange", () => {
   if (document.hidden && unlocked && vault?.autoLock) lockNow();
+  else if (!document.hidden && !unlocked && hasFaceId()) unlockWithFace(true);
 });
 
 on("lockBtn", () => lockNow());
@@ -1212,6 +1473,12 @@ on("notifSw", async () => {
   await unsubscribePush();
   renderSettings();
   toast("Meldingen uit");
+});
+on("pushRefreshBtn", async () => {
+  if (!vault?.notif) return toast("Zet eerst ‘Meldingen zonder inhoud’ aan.");
+  const ok = await subscribePush();
+  await refreshPushState();
+  toast(ok ? "Opnieuw aangemeld bij de relay" : "Aanmelden lukte niet — controleer je verbinding en iOS-meldingen.");
 });
 on("pushTestBtn", async () => {
   if (!vault?.notif) return toast("Zet eerst ‘Meldingen zonder inhoud’ aan.");
