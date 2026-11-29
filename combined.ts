@@ -52,7 +52,9 @@ const CSP = [
   "frame-ancestors 'none'",
 ].join("; ");
 
-const relay = createRelayHandler();
+const relay = createRelayHandler({
+  onCallSignal: (userId) => { void ringPush(userId); },
+});
 const RELAY_PATHS = [
   "/register",
   "/send",
@@ -93,6 +95,27 @@ const server = createServer(async (req, res) => {
   });
   res.end(buf);
 });
+
+// Inkomend gesprek: een korte, dringende push zonder inhoud. De relay kent geen
+// namen of contacten; de app zoekt zelf op wie er belt. iOS toont dit alleen
+// als Obscura op het beginscherm staat en meldingen aan staan.
+async function ringPush(userId: string) {
+  if (!pushConfigured) return;
+  const rec = relay.store.push.get(userId);
+  if (!rec) return;
+  const now = Date.now();
+  if (rec.lastRung && now - rec.lastRung < 10_000) return; // niet stapelen
+  rec.lastRung = now;
+  try {
+    await webpush.sendNotification(rec.subscription, JSON.stringify({ type: "call" }), {
+      TTL: 60,
+      urgency: "high",
+    });
+  } catch (e) {
+    const status = (e as { statusCode?: number }).statusCode;
+    if (status === 404 || status === 410) relay.store.push.delete(userId); // abonnement weg
+  }
+}
 
 async function pushDue() {
   if (!pushConfigured) return;

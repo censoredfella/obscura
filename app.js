@@ -845,15 +845,27 @@ function lockNow() {
 // ---------- push ----------
 const urlB64ToU8 = (b) => unb64u(b);
 async function subscribePush() {
-  if (!("serviceWorker" in navigator) || !("PushManager" in window)) return;
+  if (!("serviceWorker" in navigator) || !("PushManager" in window)) return false;
   try {
     const res = await fetch("/vapid");
     const { publicKey } = await res.json();
-    if (!publicKey) return;
+    if (!publicKey) return false; // relay zonder VAPID-sleutels: geen push mogelijk
     const reg = await navigator.serviceWorker.ready;
     let sub = await reg.pushManager.getSubscription();
     if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: urlB64ToU8(publicKey) });
     await api("/push/subscribe", { subscription: sub.toJSON() });
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+async function unsubscribePush() {
+  try {
+    const reg = await navigator.serviceWorker.ready;
+    const sub = await reg.pushManager?.getSubscription();
+    if (sub) await sub.unsubscribe();
+    await api("/push/unsubscribe", {});
   } catch (_) {}
 }
 
@@ -1025,13 +1037,31 @@ on("autoLockSw", () => {
   renderSettings();
 });
 on("notifSw", async () => {
-  vault.notif = !vault.notif;
-  if (vault.notif && "Notification" in window) {
-    try { await Notification.requestPermission(); } catch (_) {}
+  if (!vault.notif) {
+    // Aanzetten: toestemming vragen binnen deze tik (iOS staat dat alleen dan toe).
+    if ("Notification" in window) {
+      let perm = Notification.permission;
+      if (perm === "default") {
+        try { perm = await Notification.requestPermission(); } catch (_) {}
+      }
+      if (perm !== "granted") {
+        return toast("Meldingen zijn geblokkeerd. Sta ze toe bij Instellingen → Meldingen → Obscura, dan rinkelen gesprekken ook.");
+      }
+    }
+    vault.notif = true;
+    await saveVault();
+    renderSettings();
+    const ok = await subscribePush();
+    toast(ok
+      ? "Meldingen aan — inkomende gesprekken rinkelen ook als de app dicht is"
+      : "Meldingen aan, maar push lukte niet. Op iPhone alleen in de app op het beginscherm (iOS 16.4 of nieuwer).");
+    return;
   }
+  vault.notif = false;
   await saveVault();
-  if (vault.notif) subscribePush();
+  await unsubscribePush();
   renderSettings();
+  toast("Meldingen uit");
 });
 on("duressBtn", async () => {
   const pin = prompt("Duress-PIN (6 cijfers). Wie deze invoert, ziet een lege notitie-app en alles wordt gewist.");
@@ -1158,6 +1188,10 @@ if ("serviceWorker" in navigator) {
     .then((rs) => Promise.all(rs.map((r) => r.unregister())))
     .then(() => navigator.serviceWorker.register("sw.js"))
     .catch(() => {});
+  // Een tik op de gespreksmelding: meteen kijken of het aanbod klaarstaat.
+  navigator.serviceWorker.addEventListener("message", (e) => {
+    if (e.data?.type === "call") window.ObscuraCall?.poll?.();
+  });
 }
 
 // app.js is de enige plek met de identiteit; call.js leunt hierop.

@@ -42,6 +42,8 @@ interface PushRec {
   subscription: { endpoint: string; keys?: { p256dh: string; auth: string } };
   lastSeen: number;
   lastNotified: number;
+  /** Laatst gestuurde gespreksmelding, tegen stapelen van pushberichten. */
+  lastRung?: number;
 }
 export interface Store {
   users: Map<string, UserRec>;
@@ -60,6 +62,11 @@ export interface RelayOptions {
   bucket?: number;
   /** Maximale berichten per IP per minuut (0 = uit). */
   rateLimit?: number;
+  /**
+   * Wordt aangeroepen zodra een belsignaal (`call: true`) voor iemand klaarstaat.
+   * De relay zelf kent geen push: combined.ts laat de telefoon overgaan.
+   */
+  onCallSignal?: (userId: string) => void;
 }
 
 function hashToken(token: string): string {
@@ -341,6 +348,10 @@ export function createRelayHandler(opts: RelayOptions = {}) {
         if (b.data.length > 200_000) return json(res, 400, { error: "signaal te groot" });
         purge();
         store.signals.push({ id: randomUUID(), toQueue: to.queueId, data: b.data, expiresAt: now() + 120_000 });
+        // Een aanbod is een oproep: laat de ontvanger overgaan, ook als de app dicht is.
+        if (b.call === true) {
+          try { opts.onCallSignal?.(b.to as string); } catch (_) {}
+        }
         return json(res, 200, { ok: true });
       }
 

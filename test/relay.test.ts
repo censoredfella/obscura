@@ -152,6 +152,26 @@ test("/signal neemt een data-string aan en levert hem eenmalig", async (t) => {
   assert.equal(turn.own, false);
 });
 
+test("alleen een belsignaal meldt de ontvanger voor push", async (t) => {
+  const rung: string[] = [];
+  const r = await start({ onCallSignal: (userId) => rung.push(userId) });
+  t.after(() => r.close());
+  await register(r.base, "alice1", KEY_A);
+  await register(r.base, "bobby1", KEY_B);
+
+  const post = (extra: Record<string, unknown>) =>
+    fetch(`${r.base}/signal`, {
+      method: "POST",
+      headers: head(KEY_A),
+      body: JSON.stringify({ to: "bobby1", data: JSON.stringify({ from: "alice1" }), ...extra }),
+    });
+
+  assert.equal((await post({})).status, 200);
+  assert.deepEqual(rung, []);
+  assert.equal((await post({ call: true })).status, 200);
+  assert.deepEqual(rung, ["bobby1"]);
+});
+
 test("onbekende ontvanger wordt niet geaccepteerd", async (t) => {
   const r = await start();
   t.after(() => r.close());

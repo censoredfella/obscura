@@ -56,7 +56,9 @@
       // payload en handtekening zitten daarin. Zonder deze wrapping antwoordt
       // /signal met 400 en komt er nooit een aanbod aan — bellen werkt dan niet.
       const data = JSON.stringify({ from: A().code, payload, sig: A().signSignal(payload) });
-      const res = await A().api("/signal", { to: peer, data });
+      // `call` laat de relay een push sturen, zodat de telefoon ook overgaat
+      // als de app dicht is.
+      const res = await A().api("/signal", { to: peer, data, call: payload?.t === "offer" });
       if (!res.ok && payload?.t !== "ice") setStatus("signaal mislukt (" + res.status + ")");
     } catch (_) {}
   }
@@ -228,7 +230,7 @@
             setStatus("geen antwoord");
             end(true);
           }
-        }, 45000);
+        }, 60000);
       } catch (e) {
         setStatus("bellen mislukt: " + e.message);
       }
@@ -263,6 +265,10 @@
     },
     stop() {
       end(true);
+    },
+    // Nodig na een gespreksmelding: meteen kijken of er een aanbod klaarstaat.
+    poll() {
+      void pollSignals();
     },
     toggleMute() {
       muted = !muted;
