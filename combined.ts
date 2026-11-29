@@ -55,6 +55,7 @@ const CSP = [
 const relay = createRelayHandler({
   onCallSignal: (userId, kind) => { void ringPush(userId, kind); },
   onPushTest: (userId) => { void sendTestPush(userId); },
+  onMessage: (userId) => { void messagePush(userId); },
 });
 const RELAY_PATHS = [
   "/register",
@@ -116,6 +117,33 @@ async function ringPush(userId: string, kind: "call" | "request") {
   } catch (e) {
     const status = (e as { statusCode?: number }).statusCode;
     if (status === 404 || status === 410) relay.store.push.delete(userId); // abonnement weg
+  }
+}
+
+// Nieuw bericht: ook zonder inhoud. De relay ziet alleen dat er iets klaarstaat;
+// de app haalt het op en ontsleutelt het zelf. Hooguit één melding per 45 s,
+// zodat een reeks berichten geen lawine wordt.
+const lastMessagePush = new Map<string, number>();
+async function messagePush(userId: string) {
+  if (!pushConfigured) return;
+  const rec = relay.store.push.get(userId);
+  if (!rec) return;
+  const now = Date.now();
+  if (now - (lastMessagePush.get(userId) || 0) < 45_000) return;
+  lastMessagePush.set(userId, now);
+  try {
+    await webpush.sendNotification(rec.subscription, JSON.stringify({ type: "message" }), {
+      TTL: 300,
+      urgency: "normal",
+    });
+  } catch (e) {
+    const status = (e as { statusCode?: number }).statusCode;
+    if (status === 404 || status === 410) {
+      relay.store.push.delete(userId); // abonnement weg
+      lastMessagePush.delete(userId);
+    } else {
+      lastMessagePush.delete(userId); // volgende poging mag het opnieuw proberen
+    }
   }
 }
 

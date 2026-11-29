@@ -72,6 +72,12 @@ export interface RelayOptions {
   onCallSignal?: (userId: string, kind: "call" | "request") => void;
   /** Stuurt een testmelding naar een gebruiker (knop in de instellingen). */
   onPushTest?: (userId: string) => void;
+  /**
+   * Wordt aangeroepen als er een bericht voor iemand klaarstaat en die persoon
+   * niet net zelf al ophaalde. Zo weet de telefoon dat er iets is zonder dat de
+   * relay ooit de inhoud ziet.
+   */
+  onMessage?: (userId: string) => void;
 }
 
 function hashToken(token: string): string {
@@ -290,6 +296,13 @@ export function createRelayHandler(opts: RelayOptions = {}) {
           blob: b.blob,
           expiresAt: now() + ttlMs,
         });
+        // Inhoudsloze melding, zodat de ontvanger het niet hoeft te pollen om te
+        // weten dát er iets klaarstaat. Haalde die net op (app open), dan slaan
+        // we het over: die ziet het bericht toch al.
+        const pr = store.push.get(b.to as string);
+        if (pr && now() - pr.lastSeen > 15_000) {
+          try { opts.onMessage?.(b.to as string); } catch (_) {}
+        }
         return json(res, 200, { ok: true });
       }
 

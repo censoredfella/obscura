@@ -243,6 +243,42 @@ test("versleutelde bijlagen zijn eenmalig en alleen voor de ontvanger", async (t
   assert.equal(again.status, 404, "na een keer ophalen is de bijlage weg");
 });
 
+test("een bericht meldt de ontvanger, tenzij die net zelf ophaalde", async (t) => {
+  let clock = 1_000_000_000;
+  const meldingen: string[] = [];
+  const r = await start({ now: () => clock, onMessage: (u) => meldingen.push(u) });
+  t.after(() => r.close());
+  await register(r.base, "alice1", KEY_A);
+  await register(r.base, "bobby1", KEY_B);
+
+  const send = () =>
+    fetch(`${r.base}/send`, {
+      method: "POST",
+      headers: head(KEY_A),
+      body: JSON.stringify({ to: "bobby1", header: "h", blob }),
+    });
+
+  // Zonder pushabonnement: niets om naartoe te melden.
+  assert.equal((await send()).status, 200);
+  assert.deepEqual(meldingen, []);
+
+  await fetch(`${r.base}/push/subscribe`, {
+    method: "POST",
+    headers: head(KEY_B),
+    body: JSON.stringify({ subscription: { endpoint: "https://push.example/abc" } }),
+  });
+
+  clock += 30_000;
+  assert.equal((await send()).status, 200);
+  assert.deepEqual(meldingen, ["bobby1"]);
+
+  // Net opgehaald (app open): geen melding.
+  clock += 5_000;
+  await fetch(`${r.base}/fetch`, { headers: head(KEY_B) });
+  assert.equal((await send()).status, 200);
+  assert.deepEqual(meldingen, ["bobby1"]);
+});
+
 test("onbekende ontvanger wordt niet geaccepteerd", async (t) => {
   const r = await start();
   t.after(() => r.close());

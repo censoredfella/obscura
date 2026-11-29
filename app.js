@@ -771,9 +771,9 @@ function renderSettings() {
       window.navigator.standalone === true || Boolean(window.matchMedia?.("(display-mode: standalone)")?.matches);
     ns.textContent = vault.notif
       ? standalone
-        ? "Aan · gesprekken en verzoeken komen ook als de app dicht is"
+        ? "Aan · berichten en gesprekken komen ook als de app dicht is"
         : "Aan · op iPhone alleen als Obscura op het beginscherm staat"
-      : "Uit · geen melding als de app dicht is";
+      : "Uit · je krijgt niets te zien als de app dicht is";
   }
   const ds = $("duressState");
   if (ds)
@@ -1203,7 +1203,7 @@ on("notifSw", async () => {
     renderSettings();
     const ok = await subscribePush();
     toast(ok
-      ? "Meldingen aan — inkomende gesprekken rinkelen ook als de app dicht is"
+      ? "Meldingen aan — berichten en gesprekken komen ook als de app dicht is"
       : "Meldingen aan, maar push lukte niet. Op iPhone alleen in de app op het beginscherm (iOS 16.4 of nieuwer).");
     return;
   }
@@ -1215,10 +1215,15 @@ on("notifSw", async () => {
 });
 on("pushTestBtn", async () => {
   if (!vault?.notif) return toast("Zet eerst ‘Meldingen zonder inhoud’ aan.");
-  await subscribePush(); // opnieuw aanmelden: de relay kan herstart zijn
+  if ("Notification" in window && Notification.permission !== "granted") {
+    return toast("Meldingen zijn niet toegestaan. Zet ze aan bij iOS → Instellingen → Meldingen → Obscura.");
+  }
+  const ok = await subscribePush(); // opnieuw aanmelden: de relay kan herstart zijn
+  if (!ok) return toast("Dit toestel kon zich niet aanmelden. Op iPhone moet Obscura op het beginscherm staan (iOS 16.4 of nieuwer).");
   const res = await api("/push/test", {});
   if (res.status === 404) return toast("De relay kent dit toestel niet. Zet meldingen uit en weer aan.");
-  toast(res.ok ? "Testmelding verstuurd — komt er niets, dan blokkeert iOS de melding." : "Testmelding mislukt (" + res.status + ")");
+  if (!res.ok) return toast("Testmelding mislukt (" + res.status + ")");
+  toast("Testmelding onderweg. Komt hij niet aan, kijk dan bij iOS → Instellingen → Meldingen → Obscura: aan, plus ‘Tijdelijke meldingen’ aan.");
 });
 on("duressBtn", async () => {
   const pin = prompt("Duress-PIN (6 cijfers). Wie deze invoert, ziet een lege notitie-app en alles wordt gewist.");

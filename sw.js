@@ -24,6 +24,20 @@ self.addEventListener("push", (e) => {
     return;
   }
 
+  if (data.type === "message") {
+    // Geen afzender en geen tekst: de relay kent die niet, en de app ontsleutelt
+    // het bericht pas als je hem opent.
+    e.waitUntil(self.registration.showNotification("Nieuw bericht", {
+      body: "Open Obscura om het te lezen.",
+      icon: "icon-192.png",
+      badge: "icon-192.png",
+      tag: "obscura-message",
+      renotify: false,
+      data: { type: "message" },
+    }));
+    return;
+  }
+
   if (data.type === "test") {
     e.waitUntil(self.registration.showNotification("Testmelding", {
       body: "Push werkt op dit toestel: gesprekken en verzoeken komen ook aan als Obscura dicht is.",
