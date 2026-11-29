@@ -36,7 +36,9 @@ const MIME: Record<string, string> = {
 // uitsluitend van de eigen origin.
 const CSP = [
   "default-src 'self'",
-  "script-src 'self'",
+  // 'wasm-unsafe-eval' is nodig voor libsodium (WebAssembly); het staat geen
+  // JavaScript-eval toe, alleen het compileren van een wasm-module.
+  "script-src 'self' 'wasm-unsafe-eval'",
   "style-src 'self' 'unsafe-inline'",
   "img-src 'self' data: blob:",
   "media-src 'self' blob:",
