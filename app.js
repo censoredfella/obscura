@@ -470,13 +470,26 @@ async function addContact(raw) {
   const contact = contactFromPayload(obj);
   if (!contact) return toast("Deze code is niet geldig ondertekend — niet toegevoegd.");
   if (contact.code === vault.code) return toast("Dat is je eigen code.");
+  if (!(await storeContact(contact))) return;
+  // De ander krijgt een verzoek: accepteren en klaar. Zonder dat kan diegene
+  // jouw gesprekken niet aannemen (onbekende afzender).
+  window.ObscuraCall?.request?.(contact.code);
+  toast("Toegevoegd: " + nameOf(contact.code) + " — verzoek verstuurd");
+  openChat(contact.code);
+}
+
+// Contact vastleggen. Gedeeld door toevoegen met code/QR en door een verzoek
+// van de andere kant accepteren.
+async function storeContact(contact) {
+  if (!vault || !contact) return false;
+  if (contact.code === vault.code) return false;
   const existing = vault.contacts[contact.code];
   const sameKey = Boolean(existing && existing.id === contact.id && existing.sigPub === contact.sigPub);
   if (existing && !sameKey) {
     const ok = confirm(
       "De sleutel van dit contact is veranderd. Dat kan betekenen dat iemand anders nu met die code meepraat.\n\nToch toevoegen?",
     );
-    if (!ok) return;
+    if (!ok) return false;
   }
   // Verificatie hoort bij de sleutel: verandert die, dan vervalt ze.
   vault.contacts[contact.code] = { ...existing, ...contact, verifiedFp: sameKey ? existing.verifiedFp || "" : "" };
@@ -484,8 +497,33 @@ async function addContact(raw) {
   await ensureSession(contact.code);
   renderContacts();
   renderChats();
-  toast("Toegevoegd: " + nameOf(contact.code));
-  openChat(contact.code);
+  return true;
+}
+
+// Iemand die jou toevoegde: laat het zien en voeg toe als je accepteert.
+async function incomingHello(code, payload, sig) {
+  if (!vault || !code || contactOf(code)) return;
+  let pub = null;
+  try {
+    const res = await fetch("/pubkey?userId=" + encodeURIComponent(code));
+    if (!res.ok) return;
+    pub = await res.json();
+  } catch (_) {
+    return;
+  }
+  let bundle = null;
+  try { bundle = JSON.parse(pub.bundle || "{}"); } catch (_) { return; }
+  if (!bundle?.sigPub) return;
+  // Het verzoek moet door de afzender zelf ondertekend zijn.
+  try {
+    if (!C.verifyMessage(unb64(bundle.sigPub), enc.encode(JSON.stringify(payload)), unb64(sig))) return;
+  } catch (_) {
+    return;
+  }
+  if (!confirm("Deze persoon heeft je toegevoegd:\n\n" + code.slice(0, 16) + "…\n\nToevoegen?")) return;
+  const contact = contactFromPayload({ v: 1, code, id: pub.pubkey, ...bundle });
+  if (!contact) return toast("De sleutel van dit verzoek klopt niet — niet toegevoegd.");
+  if (await storeContact(contact)) toast("Toegevoegd: " + nameOf(code));
 }
 
 // ---------- UI ----------
@@ -1203,6 +1241,7 @@ window.ObscuraApp = {
   toast,
   show,
   isContact: (code) => Boolean(contactOf(code)),
+  incomingHello,
   signSignal(obj) {
     return b64(C.signMessage(identity(), enc.encode(JSON.stringify(obj))));
   },

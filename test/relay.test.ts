@@ -154,7 +154,7 @@ test("/signal neemt een data-string aan en levert hem eenmalig", async (t) => {
 
 test("alleen een belsignaal meldt de ontvanger voor push", async (t) => {
   const rung: string[] = [];
-  const r = await start({ onCallSignal: (userId) => rung.push(userId) });
+  const r = await start({ onCallSignal: (userId, kind) => rung.push(`${userId}:${kind}`) });
   t.after(() => r.close());
   await register(r.base, "alice1", KEY_A);
   await register(r.base, "bobby1", KEY_B);
@@ -169,7 +169,32 @@ test("alleen een belsignaal meldt de ontvanger voor push", async (t) => {
   assert.equal((await post({})).status, 200);
   assert.deepEqual(rung, []);
   assert.equal((await post({ call: true })).status, 200);
-  assert.deepEqual(rung, ["bobby1"]);
+  assert.deepEqual(rung, ["bobby1:call"]);
+  assert.equal((await post({ push: true })).status, 200);
+  assert.deepEqual(rung, ["bobby1:call", "bobby1:request"]);
+});
+
+test("een contactverzoek blijft liggen, een belsignaal niet", async (t) => {
+  let clock = 1_000_000_000;
+  const r = await start({ now: () => clock });
+  t.after(() => r.close());
+  await register(r.base, "alice1", KEY_A);
+  await register(r.base, "bobby1", KEY_B);
+
+  const post = (extra: Record<string, unknown>) =>
+    fetch(`${r.base}/signal`, {
+      method: "POST",
+      headers: head(KEY_A),
+      body: JSON.stringify({ to: "bobby1", data: JSON.stringify({ from: "alice1" }), ...extra }),
+    });
+
+  assert.equal((await post({})).status, 200); // belsignaal: 2 min
+  assert.equal((await post({ push: true, ttlMs: 3_600_000 })).status, 200); // verzoek: 1 uur
+  clock += 5 * 60_000; // vijf minuten later
+
+  const got = await (await fetch(`${r.base}/signal`, { headers: head(KEY_B) })).json();
+  assert.equal(got.signals.length, 1);
+  assert.equal(JSON.parse(got.signals[0].data).from, "alice1");
 });
 
 test("onbekende ontvanger wordt niet geaccepteerd", async (t) => {

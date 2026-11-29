@@ -24,6 +24,18 @@ self.addEventListener("push", (e) => {
     return;
   }
 
+  if (data.type === "request") {
+    e.waitUntil(self.registration.showNotification("Nieuwe contactaanvraag", {
+      body: "Iemand heeft je toegevoegd. Open Obscura om te accepteren.",
+      icon: "icon-192.png",
+      badge: "icon-192.png",
+      tag: "obscura-request",
+      renotify: true,
+      data: { type: "request" },
+    }));
+    return;
+  }
+
   const body = data.type === "reminder"
     ? "Open Obscura deze week om te voorkomen dat alles wordt gewist."
     : "Nieuwe inhoud — open de app";

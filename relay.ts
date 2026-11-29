@@ -63,10 +63,11 @@ export interface RelayOptions {
   /** Maximale berichten per IP per minuut (0 = uit). */
   rateLimit?: number;
   /**
-   * Wordt aangeroepen zodra een belsignaal (`call: true`) voor iemand klaarstaat.
-   * De relay zelf kent geen push: combined.ts laat de telefoon overgaan.
+   * Wordt aangeroepen zodra er een melding voor iemand klaarstaat: een
+   * belsignaal (`call`) of een contactverzoek (`request`). De relay zelf kent
+   * geen push: combined.ts laat de telefoon overgaan of meldt het verzoek.
    */
-  onCallSignal?: (userId: string) => void;
+  onCallSignal?: (userId: string, kind: "call" | "request") => void;
 }
 
 function hashToken(token: string): string {
@@ -346,11 +347,16 @@ export function createRelayHandler(opts: RelayOptions = {}) {
         if (!to) return json(res, 404, { error: "onbekende ontvanger" });
         if (typeof b.data !== "string") return json(res, 400, { error: "data vereist" });
         if (b.data.length > 200_000) return json(res, 400, { error: "signaal te groot" });
+        // Belsignalen leven kort, een contactverzoek mag dagen wachten tot de
+        // ander de app opent.
+        const ttlMs = Number.isFinite(b.ttlMs) && b.ttlMs > 0 ? Math.min(b.ttlMs, 7 * DAY) : 120_000;
         purge();
-        store.signals.push({ id: randomUUID(), toQueue: to.queueId, data: b.data, expiresAt: now() + 120_000 });
-        // Een aanbod is een oproep: laat de ontvanger overgaan, ook als de app dicht is.
+        store.signals.push({ id: randomUUID(), toQueue: to.queueId, data: b.data, expiresAt: now() + ttlMs });
+        // Laat de ontvanger overgaan, ook als de app dicht is.
         if (b.call === true) {
-          try { opts.onCallSignal?.(b.to as string); } catch (_) {}
+          try { opts.onCallSignal?.(b.to as string, "call"); } catch (_) {}
+        } else if (b.push === true) {
+          try { opts.onCallSignal?.(b.to as string, "request"); } catch (_) {}
         }
         return json(res, 200, { ok: true });
       }

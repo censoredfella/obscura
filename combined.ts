@@ -53,7 +53,7 @@ const CSP = [
 ].join("; ");
 
 const relay = createRelayHandler({
-  onCallSignal: (userId) => { void ringPush(userId); },
+  onCallSignal: (userId, kind) => { void ringPush(userId, kind); },
 });
 const RELAY_PATHS = [
   "/register",
@@ -99,7 +99,7 @@ const server = createServer(async (req, res) => {
 // Inkomend gesprek: een korte, dringende push zonder inhoud. De relay kent geen
 // namen of contacten; de app zoekt zelf op wie er belt. iOS toont dit alleen
 // als Obscura op het beginscherm staat en meldingen aan staan.
-async function ringPush(userId: string) {
+async function ringPush(userId: string, kind: "call" | "request") {
   if (!pushConfigured) return;
   const rec = relay.store.push.get(userId);
   if (!rec) return;
@@ -107,7 +107,7 @@ async function ringPush(userId: string) {
   if (rec.lastRung && now - rec.lastRung < 10_000) return; // niet stapelen
   rec.lastRung = now;
   try {
-    await webpush.sendNotification(rec.subscription, JSON.stringify({ type: "call" }), {
+    await webpush.sendNotification(rec.subscription, JSON.stringify({ type: kind }), {
       TTL: 60,
       urgency: "high",
     });

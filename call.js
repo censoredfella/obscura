@@ -56,10 +56,18 @@
       // payload en handtekening zitten daarin. Zonder deze wrapping antwoordt
       // /signal met 400 en komt er nooit een aanbod aan — bellen werkt dan niet.
       const data = JSON.stringify({ from: A().code, payload, sig: A().signSignal(payload) });
-      // `call` laat de relay een push sturen, zodat de telefoon ook overgaat
-      // als de app dicht is.
-      const res = await A().api("/signal", { to: peer, data, call: payload?.t === "offer" });
-      if (!res.ok && payload?.t !== "ice") setStatus("signaal mislukt (" + res.status + ")");
+      const isHello = payload?.t === "hello";
+      // `call`/`push` laten de relay een melding sturen, zodat de telefoon ook
+      // overgaat (of het verzoek toont) als de app dicht is. Een verzoek mag
+      // dagen blijven liggen; belsignalen leven kort.
+      const res = await A().api("/signal", {
+        to: peer,
+        data,
+        call: payload?.t === "offer",
+        push: isHello,
+        ttlMs: isHello ? 7 * 24 * 3600 * 1000 : undefined,
+      });
+      if (!res.ok && payload?.t !== "ice" && !isHello) setStatus("signaal mislukt (" + res.status + ")");
     } catch (_) {}
   }
 
@@ -90,8 +98,11 @@
     pc.onicecandidate = (e) => { if (e.candidate) send({ t: "ice", candidate: e.candidate }); };
     pc.ontrack = (e) => {
       if (!remoteAudio) {
-        remoteAudio = new Audio();
+        // Een video-element met playsinline laat iOS het gesprek via de
+        // luidspreker afspelen; een audio-element kiest vaak de oortelefoon.
+        remoteAudio = document.createElement("video");
         remoteAudio.autoplay = true;
+        remoteAudio.setAttribute("playsinline", "");
         remoteAudio.playsInline = true;
         remoteAudio.style.display = "none";
         document.body.appendChild(remoteAudio);
@@ -106,6 +117,7 @@
         setStatus("🔒 verbonden (DTLS-SRTP)");
         clearTimeout(callTimeout);
         stopRing();
+        remoteAudio?.play?.().catch(() => {});
       } else if (state === "failed") setStatus("verbinding mislukt — probeer opnieuw");
       else if (state === "disconnected") setStatus("verbinding weg");
     };
@@ -191,8 +203,18 @@
         let msg;
         try { msg = JSON.parse(s.data); } catch (_) { continue; }
         const { from, payload, sig } = msg || {};
-        if (!from || !A().isContact(from)) continue;
-        if (!A().verifySignal(from, payload, sig)) continue; // caller-id niet te vervalsen
+        if (!from) continue;
+        if (!A().isContact(from)) {
+          // Nog geen contact: een verzoek mag alsnog binnenkomen, zodat je het
+          // kunt accepteren. Daarmee werkt toevoegen met één QR.
+          if (payload?.t === "hello") A().incomingHello?.(from, payload, sig);
+          else if (payload?.t === "offer") A().toast?.("Iemand buiten je contacten belt — voeg diegene eerst toe");
+          continue;
+        }
+        if (!A().verifySignal(from, payload, sig)) {
+          A().toast?.("Signaal van " + A().name(from) + " klopt niet — genegeerd");
+          continue; // caller-id niet te vervalsen
+        }
         await handle(from, payload);
       }
     } catch (_) {}
@@ -269,6 +291,10 @@
     // Nodig na een gespreksmelding: meteen kijken of er een aanbod klaarstaat.
     poll() {
       void pollSignals();
+    },
+    // Laat de ander weten dat je hem hebt toegevoegd (die accepteert het).
+    request(code) {
+      if (code) void send({ t: "hello" }, code);
     },
     toggleMute() {
       muted = !muted;
