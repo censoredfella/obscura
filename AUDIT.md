@@ -50,6 +50,10 @@ Extra, onderweg gevonden en gerepareerd:
   inkomende X3DH kon afronden (alleen de initiator kon iets sturen).
 - De same-origin-check weigerde elke POST achter een proxy die de `Host` herschrijft;
   nu met `x-forwarded-host` en `PUBLIC_ORIGIN`.
+- Op productie blokkeerde de eigen CSP (`script-src 'self'`) het compileren van de
+  libsodium-wasm, waardoor de app op Render een leeg scherm gaf terwijl de lokale
+  preview werkte (die proxy stuurt de CSP niet mee). Nu met `'wasm-unsafe-eval'`:
+  dat staat geen JavaScript-eval toe, alleen WebAssembly.
 
 ---
 
