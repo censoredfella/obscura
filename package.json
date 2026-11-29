@@ -1,7 +1,27 @@
 {
   "name": "obscura",
   "version": "1.0.0",
+  "private": true,
   "type": "module",
-  "scripts": { "start": "npx tsx combined.ts" },
-  "dependencies": { "tsx": "^4.19.2", "web-push": "^3.6.7" }
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "tsx combined.ts",
+    "dev": "tsx watch combined.ts",
+    "build": "npm run build:core && npm run build:qr && npm run embed",
+    "build:core": "node scripts/build-core.mjs",
+    "build:qr": "node scripts/build-qr.mjs",
+    "embed": "tsx scripts/embed.ts",
+    "test": "tsx --test test/*.test.ts"
+  },
+  "dependencies": {
+    "libsodium-wrappers-sumo": "^0.8.4",
+    "tsx": "^4.19.2",
+    "web-push": "^3.6.7"
+  },
+  "devDependencies": {
+    "esbuild": "^0.24.0",
+    "qrcode": "^1.5.4"
+  }
 }

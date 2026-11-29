@@ -1,307 +1,808 @@
-// Obscura PWA — relay transport (works across TWO DEVICES, not just two tabs).
-// Uses the EXACT same X3DH + Double Ratchet core as iOS/server (core.bundle.js).
-// The relay is zero-knowledge: it routes by random queueId, never stores the
-// sender, and only ever sees padded ciphertext.
+// Obscura PWA — één bestand, geen framework.
+//
+// Wat op dit toestel staat: één versleutelde blob (AES-256-GCM) waarvan de
+// sleutel met PBKDF2-SHA256 uit je PIN komt. Zonder PIN is die blob niet te
+// lezen. Berichten zelf worden nooit bewaard: ze leven in het geheugen en
+// verdwijnen na de ingestelde tijd.
 const C = window.ObscuraCore;
 const $ = (id) => document.getElementById(id);
-const on = (id, fn) => { const el = document.getElementById(id); if (el) el.onclick = fn; };
-const b64e = (u8) => btoa(String.fromCharCode(...u8));
-const b64d = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+const STORE = "obscura.vault.v2";
+const ATTEMPTS = "obscura.attempts";
+const MAX_ATTEMPTS = 10;
+const ITER = 310000;
+
+// ---------- helpers ----------
+const b64 = (u8) => {
+  let s = "";
+  for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode(...u8.subarray(i, i + 0x8000));
+  return btoa(s);
+};
+const unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+const b64u = (u8) => b64(u8).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+const unb64u = (s) => unb64(s.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (s.length % 4)) % 4));
+const randB64 = (n) => b64(crypto.getRandomValues(new Uint8Array(n)));
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const on = (id, fn) => { const el = $(id); if (el) el.onclick = fn; };
 
 function toast(msg) {
-  let t = document.getElementById("toast");
-  if (!t) { t = document.createElement("div"); t.id = "toast"; t.style.cssText = "position:fixed;left:50%;bottom:90px;transform:translateX(-50%);background:#1E1E1E;color:#F5F5F5;border:1px solid #262626;padding:10px 14px;border-radius:12px;font-size:14px;z-index:9999;max-width:80%;text-align:center"; document.body.appendChild(t); }
-  t.textContent = msg; t.style.display = "block";
-  clearTimeout(toast._t); toast._t = setTimeout(() => (t.style.display = "none"), 3200);
+  let t = $("toast");
+  if (!t) {
+    t = document.createElement("div");
+    t.id = "toast";
+    t.style.cssText = "position:fixed;left:50%;bottom:90px;transform:translateX(-50%);background:#1E1E1E;color:#F5F5F5;border:1px solid #262626;padding:10px 14px;border-radius:12px;font-size:14px;z-index:9999;max-width:80%;text-align:center";
+    document.body.appendChild(t);
+  }
+  t.textContent = msg;
+  t.style.display = "block";
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => (t.style.display = "none"), 3400);
 }
 window.addEventListener("error", (e) => toast("Fout: " + (e.message || "onbekend")));
 window.addEventListener("unhandledrejection", (e) => toast("Fout: " + ((e.reason && e.reason.message) || "onbekend")));
 
-// ---------- persistent per-device identity ----------
-function loadJSON(k) { try { return JSON.parse(localStorage.getItem(k) || "null"); } catch { return null; } }
-function saveJSON(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (_) {} }
-function rand(n) { let s = ""; for (let i = 0; i < n; i++) s += Math.random().toString(36).slice(2, 8); return s.slice(0, n); }
-const kpSave = (kp) => ({ pub: b64e(kp.publicKey), priv: b64e(kp.privateKey) });
-const kpLoad = (o) => ({ publicKey: b64d(o.pub), privateKey: b64d(o.priv) });
-
-let MYCODE, accessKey, identity, bundle;
-let role = null, peer = null, session = null, connected = false;
-let ttlMs = 24 * 3600_000;
-const msgs = [];
-const timers = new Map();
-const seen = new Set();
+// ---------- staat ----------
+let vault = null; // { identity, sigPub, code, access, bundle, contacts, duress, ttlH, autoLock, notif, cursor, sessions }
+let vkey = null; // AES-sleutel uit de PIN
+let sessions = {}; // code -> live sessie
+let chats = {}; // code -> { msgs: [{ mine, text, ts, expiresAt }] }
+let unlocked = false;
+let polling = false;
 let pollTimer = null;
-let notifOn = localStorage.getItem("obscura.notif") === "1";
+let currentChat = null;
 let scanStream = null;
 
-function notifyGeneric() {
-  if (!notifOn) return;
-  if (document.hidden && "Notification" in window && Notification.permission === "granted") {
-    try { new Notification("Obscura", { body: "Nieuwe inhoud — open de app" }); } catch (_) {}
-  }
-}
-function lockNow() {
-  show("lock");
-  for (const m of msgs) if (m.audio) URL.revokeObjectURL(m.audio);
-  msgs.length = 0;
-  for (const t of timers.values()) clearTimeout(t);
-  timers.clear();
-  const b = $("msgs"); if (b) b.innerHTML = "";
-  connected = false;
-}
-document.addEventListener("visibilitychange", () => {
-  if (document.hidden && localStorage.getItem("obscura.max") === "1") lockNow();
+const identity = () => ({ publicKey: unb64(vault.identity.pub), privateKey: unb64(vault.identity.priv) });
+const myBundle = () => ({
+  identityKey: identity(),
+  // De privésleutels zijn nodig om een inkomende X3DH te kunnen afronden.
+  signedPrekey: { publicKey: unb64(vault.bundle.spk.pub), privateKey: unb64(vault.bundle.spk.priv) },
+  oneTimePrekey: { publicKey: unb64(vault.bundle.opk.pub), privateKey: unb64(vault.bundle.opk.priv) },
+  signature: unb64(vault.bundle.sig),
 });
+const ttlMs = () => (vault?.ttlH || 24) * 3600_000;
+const contactOf = (code) => (vault?.contacts || {})[code];
+const nameOf = (code) => contactOf(code)?.name || "Contact " + String(code).slice(0, 4).toUpperCase();
 
-function show(name) {
-  for (const s of ["lock","chats","conv","contacts","media","call","settings","addcontact","decoy"]) { const el = $(s); if (el) el.classList.add("hidden"); }
-  const el = $(name); if (el) el.classList.remove("hidden");
-  const withTabs = ["chats","contacts","settings"].includes(name);
-  document.querySelectorAll(".tabs").forEach((t) => t.classList.toggle("hidden", !withTabs));
-  document.querySelectorAll("[data-tabs] button").forEach((b) => b.classList.toggle("on", b.dataset.tab === name));
-  if (name === "chats") renderChats();
-  if (name === "contacts") renderContacts();
-  if (name === "addcontact") renderQR();
-  if (name === "conv") { const pn = $("peerName"); if (pn) pn.textContent = "Peer " + ((peer && peer.code) || ""); }
-  if (name !== "addcontact") stopScan();
+// ---------- opslag: versleutelde blob ----------
+async function pbkdf2Bits(pin, saltB64, bits) {
+  const base = await crypto.subtle.importKey("raw", enc.encode(pin), "PBKDF2", false, ["deriveBits"]);
+  const out = await crypto.subtle.deriveBits({ name: "PBKDF2", salt: unb64(saltB64), iterations: ITER, hash: "SHA-256" }, base, bits);
+  return new Uint8Array(out);
 }
-function renderQR() {
-  const c = $("myCode"); if (c) c.textContent = MYCODE || "----";
-  const img = $("qr");
-  if (img && window.QRCodeLib && MYCODE) QRCodeLib.toDataURL(MYCODE, { margin: 1, width: 210 }).then((u) => (img.src = u)).catch(() => {});
+async function aesKey(pin, saltB64) {
+  const base = await crypto.subtle.importKey("raw", enc.encode(pin), "PBKDF2", false, ["deriveKey"]);
+  return crypto.subtle.deriveKey(
+    { name: "PBKDF2", salt: unb64(saltB64), iterations: ITER, hash: "SHA-256" },
+    base,
+    { name: "AES-GCM", length: 256 },
+    false,
+    ["encrypt", "decrypt"],
+  );
+}
+const digest = async (str) => new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(str)));
+
+async function saveVault() {
+  if (!vault || !vkey) return;
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, vkey, enc.encode(JSON.stringify(vault)));
+  localStorage.setItem(STORE, JSON.stringify({ salt: vault.salt, iv: b64(iv), ct: b64(new Uint8Array(ct)) }));
+}
+async function openVault(pin) {
+  const raw = localStorage.getItem(STORE);
+  if (!raw) return null;
+  const box = JSON.parse(raw);
+  const key = await aesKey(pin, box.salt);
+  const pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv: unb64(box.iv) }, key, unb64(box.ct));
+  const data = JSON.parse(dec.decode(pt));
+  data.salt = box.salt;
+  return { data, key };
+}
+function persistSession(code) {
+  if (!vault || !sessions[code]) return;
+  vault.sessions[code] = C.exportSession(sessions[code]);
+  saveVault();
+}
+function persistAllSessions() {
+  for (const code of Object.keys(sessions)) persistSession(code);
 }
 
-// ---------- relay transport ----------
+// ---------- wissen ----------
+async function wipeLocal() {
+  try {
+    const reg = await navigator.serviceWorker?.getRegistration();
+    const sub = await reg?.pushManager?.getSubscription();
+    if (sub) await sub.unsubscribe();
+  } catch (_) {}
+  try {
+    localStorage.clear();
+  } catch (_) {}
+  try {
+    const keys = await caches.keys();
+    await Promise.all(keys.map((k) => caches.delete(k)));
+  } catch (_) {}
+  try {
+    const regs = await navigator.serviceWorker.getRegistrations();
+    await Promise.all(regs.map((r) => r.unregister()));
+  } catch (_) {}
+  vault = null;
+  vkey = null;
+  sessions = {};
+  chats = {};
+  unlocked = false;
+  clearInterval(pollTimer);
+  pollTimer = null;
+  for (const id of ["msgs", "chatList", "contactList"]) if ($(id)) $(id).innerHTML = "";
+}
+
+// ---------- transport ----------
 async function api(path, body) {
-  return fetch(path, body ? { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) } : undefined);
+  const headers = {};
+  if (body !== undefined) headers["content-type"] = "application/json";
+  if (vault?.access) headers["x-access-key"] = vault.access;
+  const res = await fetch(path, {
+    method: body === undefined ? "GET" : "POST",
+    headers,
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  return res;
 }
 async function register() {
   try {
-    await api("/register", {
-      userId: MYCODE, accessKey, queueId: MYCODE,
-      pubkey: b64e(identity.publicKey),
-      bundle: JSON.stringify({ spk: b64e(bundle.signedPrekey.publicKey), opk: b64e(bundle.oneTimePrekey.publicKey), sig: b64e(bundle.signature) }),
+    const res = await api("/register", {
+      userId: vault.code,
+      accessKey: vault.access,
+      pubkey: vault.identity.pub,
+      bundle: JSON.stringify({
+        spk: vault.bundle.spk.pub,
+        opk: vault.bundle.opk.pub,
+        sig: vault.bundle.sig,
+        sigPub: vault.sigPub,
+      }),
     });
-  } catch (_) {}
-}
-function startPoll() { clearInterval(pollTimer); pollTimer = setInterval(poll, 2000); }
-async function sendToPeer(text) {
-  const { header, ciphertext } = C.encrypt(session, text);
-  const blob = C.toWire(ciphertext);
-  await api("/send", { accessKey, toQueue: peer.code, header: `${b64e(header.dh)}:${header.pn}:${header.n}`, blob: b64e(blob), ttlMs });
-}
-async function sendHandshake() { if (!session || !peer) return; try { await sendToPeer("\u0000HS"); } catch (_) {} }
-
-async function poll() {
-  if (!accessKey) return;
-  try {
-    const r = await fetch("/fetch?accessKey=" + encodeURIComponent(accessKey) + "&peek=1");
-    if (!r.ok) return;
-    const { messages } = await r.json();
-    for (const m of messages) {
-      if (seen.has(m.id)) continue;
-      seen.add(m.id);
-      const [dhB64, pn, n] = m.header.split(":");
-      const header = { dh: b64d(dhB64), pn: +pn, n: +n };
-      let ct;
-      try { ct = C.fromWire(b64d(m.blob)); } catch (_) { continue; }
-      if (!session && role === "responder" && peer) {
-        try { session = C.createResponderSession(bundle, peer.identity, header.dh); } catch (_) {}
-      }
-      if (!session) continue;
-      let text;
-      try { text = new TextDecoder().decode(C.decrypt(session, header, ct)); } catch (_) { continue; }
-      connected = true;
-      if (text === "\u0000HS") { renderChats(); continue; }
-      let env = null;
-      if (text[0] === "{") { try { env = JSON.parse(text); } catch (_) {} }
-      if (env && env.t === "memo") {
-        try {
-          const br = await fetch("/blob?accessKey=" + encodeURIComponent(accessKey) + "&id=" + encodeURIComponent(env.blobId));
-          const bj = await br.json();
-          const blob = bj.blobs && bj.blobs[0];
-          if (!blob) continue;
-          env.ct = blob.data;
-          const url = await decryptMemo(env);
-          msgs.push({ id: m.id, mine: false, audio: url, ts: Date.now() });
-          renderMsgs(); scheduleDisappear(m.id); renderChats(); notifyGeneric();
-        } catch (_) {}
-        continue;
-      }
-      msgs.push({ id: m.id, mine: false, text, ts: Date.now() });
-      renderMsgs(); scheduleDisappear(m.id); renderChats(); notifyGeneric();
-    }
-  } catch (_) {}
-}
-
-// ---------- disappearing ----------
-function scheduleDisappear(mid) {
-  timers.set(mid, setTimeout(() => {
-    const i = msgs.findIndex((x) => x.id === mid);
-    if (i >= 0) { if (msgs[i].audio) URL.revokeObjectURL(msgs[i].audio); msgs.splice(i, 1); renderMsgs(); renderChats(); }
-    timers.delete(mid);
-  }, ttlMs));
-}
-
-// ---------- UI ----------
-function renderChats() {
-  const el = $("chatList"); if (!el) return; el.innerHTML = "";
-  if (!peer) { el.innerHTML = '<div class="note">Nog geen contact. Voeg toe via code of QR (👥 → ＋).</div>'; return; }
-  const last = msgs[msgs.length - 1];
-  const preview = last ? (last.audio ? "🎙 Memo" : last.text) : (connected ? "E2E verbonden" : "verbinden…");
-  el.innerHTML = `<div class="row" id="peerRow"><div class="av">P</div><div class="meta"><b>Peer ${esc(peer.code)}</b><span>${esc(preview)}</span></div><div class="timer">⏱ ${Math.round(ttlMs/3600000)}h</div></div>`;
-  const row = $("peerRow");
-  if (row) row.onclick = () => show("conv");
-}
-function renderContacts() {
-  const el = $("contactList"); if (!el) return; el.innerHTML = "";
-  if (!peer) { el.innerHTML = '<div class="note">Geen contacten.</div>'; return; }
-  el.innerHTML = `<div class="row"><div class="av">P</div><div class="meta"><b>Peer ${esc(peer.code)}</b><span>safety number geverifieerd</span></div><button class="timer" data-act="msg">💬</button></div>`;
-  const b = el.querySelector("[data-act=msg]"); if (b) b.onclick = () => show("conv");
-}
-function renderMsgs() {
-  const box = $("msgs"); if (!box) return; box.innerHTML = "";
-  for (const m of msgs) {
-    const d = document.createElement("div");
-    d.className = "b " + (m.mine ? "me" : "them");
-    if (m.audio) {
-      const a = document.createElement("audio"); a.controls = true; a.src = m.audio; a.style.width = "220px"; d.appendChild(a);
-    } else {
-      d.innerHTML = `${esc(m.text)}<small>${new Date(m.ts).toLocaleTimeString([], {hour:"2-digit",minute:"2-digit"})}</small>`;
-    }
-    box.appendChild(d);
+    if (res.status === 409) toast("Deze code is al in gebruik op de relay — maak een nieuwe code.");
+  } catch (_) {
+    toast("Relay niet bereikbaar");
   }
-  box.scrollTop = box.scrollHeight;
 }
 
-// ---------- lock / duress / wipe ----------
-let pin = "";
-function buildKeypad() {
-  const k = $("key"); if (!k) return; k.innerHTML = "";
-  const add = (label, fn) => { const b = document.createElement("button"); b.textContent = label; b.onclick = fn; k.appendChild(b); };
-  for (const d of ["1","2","3","4","5","6","7","8","9"]) add(d, () => addPin(d));
-  add("0", () => addPin("0"));
-  add("✓", submitPin);
+// ---------- sessies ----------
+function roleFor(code) {
+  return vault.code < code ? "initiator" : "responder";
 }
-function addPin(d) { if (pin.length >= 6) return; pin += d; [...$("pin").children].forEach((el,i)=>el.classList.toggle("on", i<pin.length)); }
-function submitPin() {
-  if (pin.length < 4) { pin = ""; [...$("pin").children].forEach((el)=>el.classList.remove("on")); return; }
-  const d = localStorage.getItem("obscura.duress");
-  if (d && pin === d) { wipe(); show("decoy"); return; }
-  pin = ""; [...$("pin").children].forEach((el)=>el.classList.remove("on"));
-  localStorage.setItem("obscura.lastOpen", String(Date.now()));
-  show("chats"); startPoll(); armInactivity(); subscribePush();
+function bundleOf(contact) {
+  return {
+    identityKey: { publicKey: unb64(contact.id), privateKey: new Uint8Array(32) },
+    signedPrekey: { publicKey: unb64(contact.spk), privateKey: new Uint8Array(32) },
+    oneTimePrekey: { publicKey: unb64(contact.opk), privateKey: new Uint8Array(32) },
+    signature: unb64(contact.sig),
+  };
 }
-function wipe() {
-  for (const t of timers.values()) clearTimeout(t); timers.clear();
-  for (const m of msgs) if (m.audio) URL.revokeObjectURL(m.audio);
-  localStorage.removeItem("obscura.duress");
-  localStorage.removeItem("obscura.peer");
-  msgs.length = 0; peer = null; session = null; role = null; connected = false;
-  clearInterval(pollTimer); pollTimer = null;
+async function ensureSession(code) {
+  if (sessions[code]) return sessions[code];
+  const contact = contactOf(code);
+  if (!contact) return null;
+  if (vault.sessions[code]) {
+    try {
+      sessions[code] = C.importSession(vault.sessions[code]);
+      return sessions[code];
+    } catch (_) {}
+  }
+  if (roleFor(code) !== "initiator") return null;
+  try {
+    const { session } = C.createInitiatorSession(identity(), bundleOf(contact), unb64(contact.sigPub));
+    sessions[code] = session;
+    persistSession(code);
+    await sendRaw(code, "\u0000HS");
+    return session;
+  } catch (e) {
+    toast("Kon geen sessie maken: " + e.message);
+    return null;
+  }
 }
-function armInactivity() { clearTimeout(armInactivity._t); armInactivity._t = setTimeout(() => lockNow(), 15*60_000); }
+async function sendRaw(code, text) {
+  const session = sessions[code];
+  if (!session) return;
+  const { header, ciphertext } = C.encrypt(session, text);
+  persistSession(code);
+  const blob = b64(C.toWire(ciphertext));
+  const payload = `${b64(header.dh)}:${header.pn}:${header.n}`;
+  await api("/send", { to: code, header: payload, blob, ttlMs: ttlMs() });
+}
 
-// ---------- encrypted memos (voice notes) ----------
-async function decryptMemo(env) {
-  const keyB64 = new TextDecoder().decode(
-    C.decrypt(session, { dh: b64d(env.keyHeader.dh), pn: env.keyHeader.pn | 0, n: env.keyHeader.n | 0 }, b64d(env.keyCt)));
-  const key = await crypto.subtle.importKey("raw", b64d(keyB64), { name: "AES-GCM" }, false, ["decrypt"]);
-  const pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv: new Uint8Array(env.iv) }, key, b64d(env.ct));
-  return URL.createObjectURL(new Blob([pt], { type: env.mime || "audio/mp4" }));
+// Eén bericht kan bij elk contact horen (sealed sender): probeer op kopieën.
+function routeDecrypt(header, ct) {
+  for (const code of Object.keys(sessions)) {
+    const clone = C.cloneSession(sessions[code]);
+    try {
+      const pt = C.decrypt(clone, header, ct);
+      sessions[code] = clone;
+      persistSession(code);
+      return { code, text: dec.decode(pt) };
+    } catch (_) {}
+  }
+  for (const [code, contact] of Object.entries(vault.contacts)) {
+    if (sessions[code]) continue;
+    try {
+      const { session } = C.createResponderSession(myBundle(), unb64(contact.id), header.dh);
+      const pt = C.decrypt(session, header, ct);
+      sessions[code] = session;
+      persistSession(code);
+      return { code, text: dec.decode(pt) };
+    } catch (_) {}
+  }
+  return null;
 }
-async function sendMemo(blob, mime) {
-  if (!session || !peer) { toast("Nog geen verbinding"); return; }
+
+function pushMsg(code, msg) {
+  chats[code] = chats[code] || { msgs: [] };
+  chats[code].msgs.push(msg);
+  if (currentChat === code) renderMsgs();
+  renderChats();
+}
+function schedulePrune() {
+  clearInterval(schedulePrune._t);
+  schedulePrune._t = setInterval(() => {
+    let changed = false;
+    const now = Date.now();
+    for (const c of Object.values(chats)) {
+      const before = c.msgs.length;
+      c.msgs = c.msgs.filter((m) => m.expiresAt > now);
+      if (c.msgs.length !== before) changed = true;
+    }
+    if (changed) {
+      renderMsgs();
+      renderChats();
+    }
+  }, 5000);
+}
+
+// ---------- poll ----------
+async function poll() {
+  if (!unlocked || polling || !vault?.access) return;
+  polling = true;
+  try {
+    const res = await api(`/fetch?since=${vault.cursor || 0}`);
+    if (!res.ok) return;
+    const { messages, cursor } = await res.json();
+    for (const m of messages || []) {
+      try {
+        const [dhB64, pn, n] = m.header.split(":");
+        const header = { dh: unb64(dhB64), pn: +pn, n: +n };
+        const hit = routeDecrypt(header, C.fromWire(unb64(m.blob)));
+        if (!hit) continue;
+        if (hit.text === "\u0000HS") continue;
+        let env = null;
+        if (hit.text[0] === "{") { try { env = JSON.parse(hit.text); } catch (_) {} }
+        if (env && env.t === "memo") {
+          const url = await decryptMemo(hit.code, env);
+          if (url) pushMsg(hit.code, { mine: false, text: "🎙 Spraakbericht", audio: url, ts: Date.now(), expiresAt: Date.now() + ttlMs() });
+        } else {
+          pushMsg(hit.code, { mine: false, text: hit.text, ts: Date.now(), expiresAt: Date.now() + ttlMs() });
+          notifyGeneric(hit.code);
+        }
+      } catch (_) {}
+    }
+    if (typeof cursor === "number" && cursor !== vault.cursor) {
+      vault.cursor = cursor;
+      saveVault();
+    }
+  } catch (_) {
+    /* offline */
+  } finally {
+    polling = false;
+  }
+}
+function startPoll() {
+  clearInterval(pollTimer);
+  pollTimer = setInterval(poll, 2500);
+  poll();
+}
+function notifyGeneric(code) {
+  if (!vault?.notif) return;
+  if (document.hidden && "Notification" in window && Notification.permission === "granted") {
+    try { new Notification("Obscura", { body: "Nieuwe inhoud van " + nameOf(code) }); } catch (_) {}
+  }
+}
+
+// ---------- spraakberichten ----------
+async function decryptMemo(code, env) {
+  try {
+    const session = sessions[code];
+    if (!session) return null;
+    const res = await api(`/blob?id=${encodeURIComponent(env.blobId)}`);
+    if (!res.ok) return null;
+    const { data } = await res.json();
+    const keyBytes = C.decrypt(session, { dh: unb64(env.keyHeader.dh), pn: env.keyHeader.pn | 0, n: env.keyHeader.n | 0 }, unb64(env.keyCt));
+    const key = await crypto.subtle.importKey("raw", keyBytes, { name: "AES-GCM" }, false, ["decrypt"]);
+    const pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv: new Uint8Array(env.iv) }, key, unb64(data));
+    return URL.createObjectURL(new Blob([pt], { type: env.mime || "audio/mp4" }));
+  } catch (_) {
+    return null;
+  }
+}
+
+let recorder = null;
+let recChunks = [];
+async function sendMemo(code, blob, mime) {
+  const session = await ensureSession(code);
+  if (!session) return toast("Nog geen sessie");
   try {
     const raw = new Uint8Array(await blob.arrayBuffer());
     const key = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, true, ["encrypt", "decrypt"]);
     const iv = crypto.getRandomValues(new Uint8Array(12));
     const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, raw);
     const rawKey = new Uint8Array(await crypto.subtle.exportKey("raw", key));
-    const km = C.encrypt(session, b64e(rawKey));
-    const ctB64 = b64e(new Uint8Array(ct));
-    const br = await api("/blob", { accessKey, toQueue: peer.code, data: ctB64, ttlMs });
-    const blobId = (await br.json()).id;
-    const env = { t: "memo", blobId, iv: Array.from(iv), mime,
-      keyHeader: { dh: b64e(km.header.dh), pn: km.header.pn, n: km.header.n }, keyCt: b64e(km.ciphertext) };
-    const mid = "memo-" + Date.now();
-    msgs.push({ id: mid, mine: true, audio: URL.createObjectURL(blob), ts: Date.now() });
-    renderMsgs(); scheduleDisappear(mid); renderChats();
-    await sendToPeer(JSON.stringify(env));
-    toast("Memo verzonden");
-  } catch (e) { toast("Memo mislukt: " + e.message); }
+    const km = C.encrypt(session, rawKey);
+    const res = await api("/blob", { to: code, data: b64(new Uint8Array(ct)), ttlMs: ttlMs() });
+    if (!res.ok) return toast("Memo versturen mislukt");
+    const { id } = await res.json();
+    await sendRaw(code, JSON.stringify({
+      t: "memo", blobId: id, iv: Array.from(iv), mime,
+      keyHeader: { dh: b64(km.header.dh), pn: km.header.pn, n: km.header.n }, keyCt: b64(km.ciphertext),
+    }));
+    pushMsg(code, { mine: true, text: "🎙 Spraakbericht", audio: URL.createObjectURL(blob), ts: Date.now(), expiresAt: Date.now() + ttlMs() });
+  } catch (e) {
+    toast("Memo mislukt: " + e.message);
+  }
 }
-let rec = null, chunks = [], recMime = "";
-on("recBtn", async () => {
-  if (!C || !session) { toast("Nog geen verbinding — voeg contact toe"); return; }
-  if (rec && rec.state === "recording") { try { rec.stop(); } catch (_) {} return; }
-  if (!window.MediaRecorder || !navigator.mediaDevices) { toast("Opnemen niet ondersteund"); return; }
+
+// ---------- contacten ----------
+function myPayload() {
+  return "OB1:" + b64u(enc.encode(JSON.stringify({
+    v: 1,
+    code: vault.code,
+    id: vault.identity.pub,
+    spk: vault.bundle.spk.pub,
+    opk: vault.bundle.opk.pub,
+    sig: vault.bundle.sig,
+    sigPub: vault.sigPub,
+  })));
+}
+function contactFromPayload(obj) {
+  if (!obj || obj.v !== 1 || !obj.code || !obj.id || !obj.spk || !obj.opk || !obj.sig || !obj.sigPub) return null;
+  const bundle = {
+    identityKey: { publicKey: unb64(obj.id), privateKey: new Uint8Array(32) },
+    signedPrekey: { publicKey: unb64(obj.spk), privateKey: new Uint8Array(32) },
+    oneTimePrekey: { publicKey: unb64(obj.opk), privateKey: new Uint8Array(32) },
+    signature: unb64(obj.sig),
+  };
+  if (!C.verifyPrekeyBundle(bundle, unb64(obj.sigPub))) return null; // handtekening klopt niet
+  return { code: obj.code, id: obj.id, spk: obj.spk, opk: obj.opk, sig: obj.sig, sigPub: obj.sigPub, name: obj.name || "" };
+}
+async function addContact(raw) {
+  const text = (raw || "").trim();
+  if (!text) return toast("Voer een code in.");
+  let obj = null;
+  if (text.startsWith("OB1:")) {
+    try { obj = JSON.parse(dec.decode(unb64u(text.slice(4)))); } catch (_) { return toast("Code niet leesbaar."); }
+  } else {
+    // korte code: alleen bruikbaar als die persoon nu geregistreerd is
+    const res = await fetch("/pubkey?userId=" + encodeURIComponent(text));
+    if (!res.ok) return toast("Onbekende code. Vraag de volledige OB1-code of QR.");
+    const j = await res.json();
+    try { obj = { v: 1, code: j.userId, id: j.pubkey, ...JSON.parse(j.bundle) }; } catch (_) { return toast("Deze code heeft geen geldige sleutel."); }
+  }
+  const contact = contactFromPayload(obj);
+  if (!contact) return toast("Deze code is niet geldig ondertekend — niet toegevoegd.");
+  if (contact.code === vault.code) return toast("Dat is je eigen code.");
+  vault.contacts[contact.code] = { ...vault.contacts[contact.code], ...contact };
+  await saveVault();
+  await ensureSession(contact.code);
+  renderContacts();
+  renderChats();
+  toast("Toegevoegd: " + nameOf(contact.code));
+  openChat(contact.code);
+}
+
+// ---------- UI ----------
+function show(name) {
+  for (const s of ["setup", "lock", "chats", "conv", "contacts", "addcontact", "settings", "call", "decoy"]) {
+    const el = $(s);
+    if (el) el.classList.add("hidden");
+  }
+  const el = $(name);
+  if (el) el.classList.remove("hidden");
+  const withTabs = ["chats", "contacts", "settings"].includes(name);
+  document.querySelectorAll(".tabs").forEach((t) => t.classList.toggle("hidden", !withTabs));
+  document.querySelectorAll("[data-tabs] button").forEach((b) => b.classList.toggle("on", b.dataset.tab === name));
+  if (name === "chats") renderChats();
+  if (name === "contacts") renderContacts();
+  if (name === "addcontact") renderMyCode();
+  if (name !== "addcontact") stopScan();
+  if (name === "settings") renderSettings();
+}
+
+function renderMyCode() {
+  if (!vault) return;
+  const el = $("myCode");
+  if (el) el.textContent = myPayload();
+  const img = $("qr");
+  if (img && window.QRCodeLib) {
+    QRCodeLib.toDataURL(myPayload(), { margin: 1, width: 200 }).then((u) => (img.src = u)).catch(() => {});
+  }
+}
+
+function renderChats() {
+  const list = $("chatList");
+  if (!list) return;
+  if (!vault) return;
+  const codes = new Set([...Object.keys(vault.contacts), ...Object.keys(chats)]);
+  list.innerHTML = "";
+  if (!codes.size) {
+    list.innerHTML = '<div class="note">Nog geen contacten. Tik op ✎ om iemand toe te voegen met een code of QR.</div>';
+    return;
+  }
+  for (const code of codes) {
+    const last = (chats[code]?.msgs || [])[chats[code]?.msgs.length - 1];
+    const row = document.createElement("button");
+    row.className = "row";
+    row.innerHTML = `<div class="av">${esc(nameOf(code).slice(0, 1).toUpperCase())}</div>
+      <div class="meta"><b>${esc(nameOf(code))}</b><span>${esc(last ? last.text : "nieuw gesprek")}</span></div>
+      <div class="timer">${Math.round(ttlMs() / 3600_000)}h</div>`;
+    row.onclick = () => openChat(code);
+    list.appendChild(row);
+  }
+}
+
+function renderContacts() {
+  const list = $("contactList");
+  if (!list) return;
+  const codes = Object.keys(vault.contacts);
+  list.innerHTML = "";
+  if (!codes.length) {
+    list.innerHTML = '<div class="note">Geen contacten. Voeg iemand toe met de ＋.</div>';
+    return;
+  }
+  for (const code of codes) {
+    const row = document.createElement("button");
+    row.className = "row";
+    row.innerHTML = `<div class="av">${esc(nameOf(code).slice(0, 1).toUpperCase())}</div>
+      <div class="meta"><b>${esc(nameOf(code))}</b><span>sleutel geverifieerd ✓</span></div>
+      <span class="timer">💬</span>`;
+    row.onclick = () => openChat(code);
+    list.appendChild(row);
+  }
+}
+
+function openChat(code) {
+  currentChat = code;
+  $("peerName").textContent = nameOf(code);
+  $("ttlPill").textContent = Math.round(ttlMs() / 3600_000) + "h";
+  show("conv");
+  renderMsgs();
+  ensureSession(code).then(() => renderMsgs());
+}
+
+function renderMsgs() {
+  const box = $("msgs");
+  if (!box) return;
+  const list = currentChat ? chats[currentChat]?.msgs || [] : [];
+  box.innerHTML = "";
+  for (const m of list) {
+    const d = document.createElement("div");
+    d.className = "b " + (m.mine ? "me" : "them");
+    if (m.audio) {
+      const a = document.createElement("audio");
+      a.controls = true;
+      a.src = m.audio;
+      a.style.width = "220px";
+      d.appendChild(a);
+    } else {
+      d.innerHTML = `${esc(m.text)}<small>${new Date(m.ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</small>`;
+    }
+    box.appendChild(d);
+  }
+  box.scrollTop = box.scrollHeight;
+}
+
+function renderSettings() {
+  if (!vault) return;
+  const ttlLabel = $("ttlSet");
+  if (ttlLabel) ttlLabel.textContent = vault.ttlH >= 24 ? vault.ttlH / 24 + " dagen" : vault.ttlH + " uur";
+  document.querySelectorAll("#ttlSeg button").forEach((b) => b.classList.toggle("on", +b.dataset.h === vault.ttlH));
+  $("autoLockSw")?.classList.toggle("on", !!vault.autoLock);
+  $("notifSw")?.classList.toggle("on", !!vault.notif);
+  const ds = $("duressState");
+  if (ds) ds.textContent = localStorage.getItem("obscura.duress") ? "Ingesteld · tweede PIN wist alles" : "Niet ingesteld · tweede PIN wist alles";
+  const fp = $("myFingerprint");
+  if (fp) fp.textContent = (vault.fingerprint || "").replace(/(.{4})/g, "$1 ").trim() || "—";
+}
+
+// ---------- PIN ----------
+function buildPad(containerId, onDigit, onOk) {
+  const pad = $(containerId);
+  if (!pad) return;
+  pad.innerHTML = "";
+  const add = (label, fn) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.textContent = label;
+    b.onclick = fn;
+    pad.appendChild(b);
+  };
+  for (const d of ["1", "2", "3", "4", "5", "6", "7", "8", "9"]) add(d, () => onDigit(d));
+  add("⌫", () => onDigit("back"));
+  add("0", () => onDigit("0"));
+  add("✓", onOk);
+}
+function paintDots(id, len) {
+  const el = $(id);
+  if (!el) return;
+  [...el.children].forEach((c, i) => c.classList.toggle("on", i < len));
+}
+
+let pinBuffer = "";
+let setupStage = "first";
+let setupFirst = "";
+
+async function doSetup(pin) {
+  const salt = randB64(16);
+  vkey = await aesKey(pin, salt);
+  const id = C.generateKeyPair();
+  const bundle = C.buildPrekeyBundle(id);
+  const sigPub = C.signingPublicKey(id);
+  const fingerprint = b64(await digest(b64(sigPub))).slice(0, 16);
+  vault = {
+    salt,
+    identity: { pub: b64(id.publicKey), priv: b64(id.privateKey) },
+    sigPub: b64(sigPub),
+    code: b64u(crypto.getRandomValues(new Uint8Array(9))),
+    access: b64u(crypto.getRandomValues(new Uint8Array(36))),
+    bundle: {
+      spk: { pub: b64(bundle.signedPrekey.publicKey), priv: b64(bundle.signedPrekey.privateKey) },
+      opk: { pub: b64(bundle.oneTimePrekey.publicKey), priv: b64(bundle.oneTimePrekey.privateKey) },
+      sig: b64(bundle.signature),
+    },
+    contacts: {},
+    ttlH: 24,
+    autoLock: false,
+    notif: false,
+    cursor: 0,
+    sessions: {},
+    fingerprint,
+  };
+  await saveVault();
+  await register();
+  unlocked = true;
+  pinBuffer = "";
+  paintDots("setupPin", 0);
+  startPoll();
+  schedulePrune();
+  show("chats");
+  toast("Klaar. Deel je code via ✎ → Contact toevoegen.");
+}
+
+async function tryUnlock(pin) {
+  const attempts = Number(localStorage.getItem(ATTEMPTS) || 0);
+  // Duress-PIN staat buiten de vault (die is met de echte PIN versleuteld).
   try {
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    recMime = MediaRecorder.isTypeSupported("audio/webm") ? "audio/webm" : (MediaRecorder.isTypeSupported("audio/mp4") ? "audio/mp4" : "");
-    chunks = [];
-    rec = new MediaRecorder(stream, recMime ? { mimeType: recMime } : undefined);
-    rec.ondataavailable = (e) => { if (e.data.size) chunks.push(e.data); };
-    rec.onstop = () => { const b = $("recBtn"); if (b) b.textContent = "🎙"; stream.getTracks().forEach((t) => t.stop()); sendMemo(new Blob(chunks, { type: recMime || "audio/mp4" }), recMime || "audio/mp4"); };
-    rec.onerror = () => { toast("Opname-fout"); stream.getTracks().forEach((t) => t.stop()); const b = $("recBtn"); if (b) b.textContent = "🎙"; };
-    rec.start();
-    const rb = $("recBtn"); if (rb) rb.textContent = "⏹";
-    toast("Opnemen… tik nogmaals om te stoppen");
-  } catch (e) { toast("Geen microfoon: " + e.message); }
+    const raw = localStorage.getItem("obscura.duress");
+    if (raw) {
+      const d = JSON.parse(raw);
+      if (b64(await pbkdf2Bits(pin, d.salt, 256)) === d.hash) {
+        await wipeLocal();
+        show("decoy");
+        return;
+      }
+    }
+  } catch (_) {}
+  let opened = null;
+  try {
+    opened = await openVault(pin);
+  } catch (_) {
+    opened = null;
+  }
+  if (!opened) {
+    const n = attempts + 1;
+    localStorage.setItem(ATTEMPTS, String(n));
+    pinBuffer = "";
+    paintDots("pin", 0);
+    if (n >= MAX_ATTEMPTS) {
+      await wipeLocal();
+      toast("Te veel pogingen — alles gewist.");
+      location.reload();
+      return;
+    }
+    const left = MAX_ATTEMPTS - n;
+    $("lockNote").textContent = `Onjuiste PIN · nog ${left} poging${left === 1 ? "" : "en"}`;
+    return;
+  }
+  localStorage.setItem(ATTEMPTS, "0");
+  vault = opened.data;
+  vkey = opened.key;
+  sessions = {};
+  for (const [code, blob] of Object.entries(vault.sessions || {})) {
+    try { sessions[code] = C.importSession(blob); } catch (_) {}
+  }
+  unlocked = true;
+  pinBuffer = "";
+  paintDots("pin", 0);
+  await register();
+  startPoll();
+  schedulePrune();
+  if (vault.notif) subscribePush();
+  show("chats");
+}
+
+function lockNow() {
+  for (const c of Object.values(chats)) for (const m of c.msgs) if (m.audio) URL.revokeObjectURL(m.audio);
+  chats = {};
+  currentChat = null;
+  unlocked = false;
+  clearInterval(pollTimer);
+  pollTimer = null;
+  sessions = {};
+  show("lock");
+}
+
+// ---------- push ----------
+const urlB64ToU8 = (b) => unb64u(b);
+async function subscribePush() {
+  if (!("serviceWorker" in navigator) || !("PushManager" in window)) return;
+  try {
+    const res = await fetch("/vapid");
+    const { publicKey } = await res.json();
+    if (!publicKey) return;
+    const reg = await navigator.serviceWorker.ready;
+    let sub = await reg.pushManager.getSubscription();
+    if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: urlB64ToU8(publicKey) });
+    await api("/push/subscribe", { subscription: sub.toJSON() });
+  } catch (_) {}
+}
+
+// ---------- opstarten ----------
+buildPad("setupPad", (d) => {
+  if (d === "back") pinBuffer = pinBuffer.slice(0, -1);
+  else if (pinBuffer.length < 6) pinBuffer += d;
+  paintDots("setupPin", pinBuffer.length);
+  if (pinBuffer.length === 6) {
+    if (setupStage === "first") {
+      setupFirst = pinBuffer;
+      pinBuffer = "";
+      setupStage = "confirm";
+      paintDots("setupPin", 0);
+      $("setupHint").textContent = "Nog een keer, om typefouten uit te sluiten.";
+    } else if (pinBuffer === setupFirst) {
+      doSetup(pinBuffer);
+    } else {
+      setupStage = "first";
+      setupFirst = "";
+      pinBuffer = "";
+      paintDots("setupPin", 0);
+      $("setupHint").textContent = "De twee PINs waren niet gelijk. Probeer opnieuw.";
+    }
+  }
+}, () => {});
+
+buildPad("key", (d) => {
+  if (d === "back") pinBuffer = pinBuffer.slice(0, -1);
+  else if (pinBuffer.length < 6) pinBuffer += d;
+  paintDots("pin", pinBuffer.length);
+  if (pinBuffer.length === 6) tryUnlock(pinBuffer);
+}, () => { if (pinBuffer.length === 6) tryUnlock(pinBuffer); });
+
+document.querySelectorAll("[data-tabs] button").forEach((b) => (b.onclick = () => show(b.dataset.tab)));
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden && unlocked && vault?.autoLock) lockNow();
 });
 
-// ---------- add contact by code / QR ----------
-function setupPeerSession() {
-  if (!peer) return;
-  const empty = new Uint8Array(32);
-  const pb = {
-    identityKey: { publicKey: peer.identity, privateKey: empty },
-    signedPrekey: { publicKey: peer.spk, privateKey: empty },
-    oneTimePrekey: { publicKey: peer.opk, privateKey: empty },
-    signature: peer.sig,
-  };
-  role = MYCODE < peer.code ? "initiator" : "responder";
-  session = null;
-  if (role === "initiator") {
-    try { session = C.createInitiatorSession(identity, pb).session; connected = true; sendHandshake(); } catch (e) { toast("Sessie-fout: " + e.message); }
+on("lockBtn", () => lockNow());
+on("backBtn", () => { currentChat = null; show("chats"); });
+on("newChatBtn", () => show("addcontact"));
+on("addContactBtn", () => show("addcontact"));
+on("addBack", () => show("contacts"));
+on("addCodeBtn", () => { const el = $("codeInput"); addContact(el ? el.value : ""); });
+on("copyCodeBtn", async () => {
+  try { await navigator.clipboard.writeText(myPayload()); toast("Code gekopieerd"); }
+  catch (_) { toast("Kopiëren lukte niet — selecteer de code hierboven"); }
+});
+on("sendBtn", async () => {
+  const input = $("input");
+  const value = input.value.trim();
+  if (!value || !currentChat) return;
+  const session = await ensureSession(currentChat);
+  if (!session) {
+    toast(roleFor(currentChat) === "initiator" ? "Nog geen sessie" : "Wacht op het eerste bericht van dit contact");
+    return;
   }
-  renderChats(); renderContacts();
-}
-function savePeer() {
-  if (!peer) return;
-  saveJSON("obscura.peer", { code: peer.code, pub: b64e(peer.identity), spk: b64e(peer.spk), opk: b64e(peer.opk), sig: b64e(peer.sig) });
-}
-async function addCode(raw) {
-  const v = (raw || "").trim();
-  if (!v) { toast("Voer een code in."); return; }
-  if (v === MYCODE) { toast("Dat is je eigen code — deel 'm met de ander."); return; }
+  input.value = "";
   try {
-    const r = await fetch("/pubkey?userId=" + encodeURIComponent(v));
-    if (!r.ok) { toast("Code niet gevonden op de relay. Is de ander online geregistreerd?"); return; }
-    const j = await r.json();
-    let b = {}; try { b = JSON.parse(j.bundle || "{}"); } catch (_) {}
-    if (!b.spk) { toast("Deze code heeft geen geldig sleutelbundel."); return; }
-    peer = { code: v, identity: b64d(j.pubkey), spk: b64d(b.spk), opk: b64d(b.opk), sig: b64d(b.sig) };
-    savePeer();
-    setupPeerSession();
-    show("chats");
-    startPoll();
-    toast("Contact toegevoegd: " + v);
-  } catch (e) { toast("Kon code niet laden: " + e.message); }
-}
-function stopScan() {
-  if (scanStream) { try { scanStream.getTracks().forEach((t) => t.stop()); } catch (_) {} scanStream = null; }
-  const v = $("scanVid"); if (v) { try { v.pause(); } catch (_) {} v.style.display = "none"; }
-}
-async function scanQR() {
-  if (!("BarcodeDetector" in window)) { toast("QR scannen niet ondersteund in deze browser — typ de code."); return; }
-  if (scanStream) { stopScan(); return; }
+    await sendRaw(currentChat, value);
+    pushMsg(currentChat, { mine: true, text: value, ts: Date.now(), expiresAt: Date.now() + ttlMs() });
+  } catch (e) {
+    toast("Versturen mislukt: " + e.message);
+  }
+});
+$("input")?.addEventListener("keydown", (e) => {
+  if (e.key === "Enter") $("sendBtn")?.click();
+});
+
+document.querySelectorAll("#ttlSeg button").forEach((b) => (b.onclick = () => {
+  vault.ttlH = +b.dataset.h;
+  saveVault();
+  renderSettings();
+}));
+on("autoLockSw", () => {
+  vault.autoLock = !vault.autoLock;
+  saveVault();
+  renderSettings();
+});
+on("notifSw", async () => {
+  vault.notif = !vault.notif;
+  if (vault.notif && "Notification" in window) {
+    try { await Notification.requestPermission(); } catch (_) {}
+  }
+  await saveVault();
+  if (vault.notif) subscribePush();
+  renderSettings();
+});
+on("duressBtn", async () => {
+  const pin = prompt("Duress-PIN (6 cijfers). Wie deze invoert, ziet een lege notitie-app en alles wordt gewist.");
+  if (!pin || pin.length !== 6 || !/^\d{6}$/.test(pin)) return toast("Gebruik 6 cijfers.");
+  const salt = randB64(16);
+  localStorage.setItem("obscura.duress", JSON.stringify({ salt, hash: b64(await pbkdf2Bits(pin, salt, 256)) }));
+  renderSettings();
+  toast("Duress-PIN ingesteld");
+});
+on("wipeNowBtn", async () => {
+  if (!confirm("Alles wissen? Je identiteit, contacten en sleutels verdwijnen. Dit kan niet terug.")) return;
+  await wipeLocal();
+  location.reload();
+});
+on("recBtn", async () => {
+  if (!currentChat) return;
+  if (recorder && recorder.state === "recording") { recorder.stop(); return; }
+  if (!window.MediaRecorder || !navigator.mediaDevices) return toast("Opnemen wordt hier niet ondersteund");
   try {
-    const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" } });
-    scanStream = stream;
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    const mime = MediaRecorder.isTypeSupported("audio/webm") ? "audio/webm" : "";
+    recChunks = [];
+    recorder = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined);
+    recorder.ondataavailable = (e) => { if (e.data.size) recChunks.push(e.data); };
+    recorder.onstop = async () => {
+      stream.getTracks().forEach((t) => t.stop());
+      $("recBtn")?.classList.remove("on");
+      await sendMemo(currentChat, new Blob(recChunks, { type: mime || "audio/mp4" }), mime || "audio/mp4");
+    };
+    recorder.start();
+    $("recBtn")?.classList.add("on");
+    toast("Opnemen… tik nogmaals om te stoppen");
+  } catch (e) {
+    toast("Microfoon: " + e.message);
+  }
+});
+
+on("callBtn", () => {
+  if (!currentChat) return;
+  $("callName").textContent = nameOf(currentChat);
+  $("callAv").textContent = nameOf(currentChat).slice(0, 1).toUpperCase();
+  $("callStatus").textContent = "verbinden…";
+  show("call");
+  window.ObscuraCall?.start(currentChat);
+});
+on("endBtn", () => {
+  window.ObscuraCall?.stop();
+  if (currentChat) openChat(currentChat); else show("chats");
+});
+on("muteBtn", () => {
+  const muted = window.ObscuraCall?.toggleMute();
+  $("muteBtn").classList.toggle("on", !!muted);
+  toast(muted ? "Microfoon uit" : "Microfoon aan");
+});
+on("spkBtn", () => $("spkBtn").classList.toggle("acc"));
+on("acceptBtn", () => window.ObscuraCall?.accept());
+on("declineBtn", () => window.ObscuraCall?.decline());
+
+on("scanBtn", async () => {
+  if (!("BarcodeDetector" in window)) return toast("QR scannen wordt hier niet ondersteund — plak de code.");
+  if (scanStream) return stopScan();
+  try {
+    scanStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" } });
     const v = $("scanVid");
-    v.srcObject = stream; v.style.display = "block";
+    v.srcObject = scanStream;
+    v.classList.remove("hidden");
     await v.play().catch(() => {});
     const det = new BarcodeDetector({ formats: ["qr_code"] });
     const canvas = document.createElement("canvas");
@@ -309,142 +810,77 @@ async function scanQR() {
     const tick = async () => {
       if (!scanStream) return;
       if (v.videoWidth) {
-        canvas.width = v.videoWidth; canvas.height = v.videoHeight;
+        canvas.width = v.videoWidth;
+        canvas.height = v.videoHeight;
         ctx.drawImage(v, 0, 0, canvas.width, canvas.height);
-        try { const codes = await det.detect(canvas); if (codes && codes.length) { stopScan(); addCode(codes[0].rawValue); return; } } catch (_) {}
+        try {
+          const codes = await det.detect(canvas);
+          if (codes && codes.length) {
+            const value = codes[0].rawValue;
+            stopScan();
+            addContact(value);
+            return;
+          }
+        } catch (_) {}
       }
       requestAnimationFrame(tick);
     };
     requestAnimationFrame(tick);
-    toast("Richt de camera op de QR-code");
-  } catch (e) { stopScan(); toast("Camera: " + e.message); }
-}
-
-// ---------- web push (weekly reminder) ----------
-const VAPID_PUBLIC = "BIew6rXL4RT0Es2ew6FVOqMjrZ5x9Jr4ug1Gj-m8dOKVcbPQohb83ZJqZn0m_9yVRixy-Q4b_62KP7b-8eAXpIo";
-function urlB64ToU8(b64) {
-  const pad = (b64 + "=".repeat((4 - (b64.length % 4)) % 4)).replace(/-/g, "+").replace(/_/g, "/");
-  const raw = atob(pad); const u = new Uint8Array(raw.length);
-  for (let i = 0; i < raw.length; i++) u[i] = raw.charCodeAt(i);
-  return u;
-}
-async function subscribePush() {
-  if (!("serviceWorker" in navigator) || !("PushManager" in window)) return;
-  try {
-    const reg = await navigator.serviceWorker.ready;
-    let sub = await reg.pushManager.getSubscription();
-    if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: urlB64ToU8(VAPID_PUBLIC) });
-    await api("/push/subscribe", { accessKey, subscription: sub.toJSON() });
-  } catch (_) { /* permission not granted / unsupported (e.g. in-app browser) */ }
-}
-
-// ---------- boot ----------
-buildKeypad();
-(async () => {
-  if (!C) { toast("Kern niet geladen"); return; }
-  await C.initSodium();
-  MYCODE = localStorage.getItem("obscura.code") || rand(12);
-  localStorage.setItem("obscura.code", MYCODE);
-  accessKey = localStorage.getItem("obscura.access") || (rand(16) + rand(16));
-  localStorage.setItem("obscura.access", accessKey);
-  const idk = loadJSON("obscura.idkey");
-  identity = idk ? kpLoad(idk) : C.generateKeyPair();
-  saveJSON("obscura.idkey", kpSave(identity));
-  const bj = loadJSON("obscura.bundle");
-  if (bj && bj.spk) {
-    bundle = { identityKey: identity, signedPrekey: kpLoad(bj.spk), oneTimePrekey: kpLoad(bj.opk), signature: b64d(bj.sig) };
-  } else {
-    bundle = C.buildPrekeyBundle(identity);
-    saveJSON("obscura.bundle", { spk: kpSave(bundle.signedPrekey), opk: kpSave(bundle.oneTimePrekey), sig: b64e(bundle.signature) });
+  } catch (e) {
+    stopScan();
+    toast("Camera: " + e.message);
   }
-  // 7-day inactivity: no email/number, so a lost code = gone.
-  const DAY = 24 * 3600_000;
-  const last = +localStorage.getItem("obscura.lastOpen") || 0;
-  const now = Date.now();
-  if (last && now - last > 7 * DAY) { wipe(); try { localStorage.removeItem("obscura.lastOpen"); } catch (_) {} }
-  else if (last && now - last > 5 * DAY) { setTimeout(() => toast("⚠️ Open Obscura elke week, anders wordt alles gewist."), 900); }
-  await register();
-  // restore a saved contact (re-handshake on both sides)
-  const pj = loadJSON("obscura.peer");
-  if (pj && pj.code && pj.spk) {
-    peer = { code: pj.code, identity: b64d(pj.pub), spk: b64d(pj.spk), opk: b64d(pj.opk), sig: b64d(pj.sig) };
-    setupPeerSession();
+});
+function stopScan() {
+  if (scanStream) {
+    try { scanStream.getTracks().forEach((t) => t.stop()); } catch (_) {}
+    scanStream = null;
   }
-  show("lock");
-  if (localStorage.getItem("obscura.max") === "1") { const m = $("maxSw"); if (m) m.classList.add("on"); ttlMs = 15 * 60_000; setTTL(0.25); }
-  if (notifOn) { const n = $("notifSw"); if (n) n.classList.add("on"); }
-  if ("Notification" in window && Notification.permission === "granted") subscribePush();
-  toast("Obscura v11");
-})();
-window.ObscuraApp = {
-  get code() { return MYCODE; },
-  get access() { return accessKey; },
-  get peer() { return peer ? peer.code : null; },
-  get connected() { return connected; },
-};
-
-// ---------- handlers (safe: missing element never kills the rest) ----------
-on("sendBtn", () => {
-  if (!C) { toast("Kern niet geladen"); return; }
-  const v = $("input").value.trim();
-  if (!v) return;
-  if (!session || !peer) { toast("Nog geen verbinding — voeg contact toe"); return; }
-  $("input").value = "";
-  sendToPeer(v).then(() => {
-    const h = { n: msgs.length };
-    msgs.push({ id: "me-" + Date.now() + "-" + Math.random(), mine: true, text: v, ts: Date.now() });
-    renderMsgs(); scheduleDisappear(msgs[msgs.length-1].id); renderChats();
-  }).catch((e) => toast("Versturen mislukt: " + e.message));
-});
-const inputEl = $("input");
-if (inputEl) inputEl.addEventListener("keydown", (e) => { if (e.key === "Enter") { const b = $("sendBtn"); if (b) b.click(); } });
-on("lockBtn", () => lockNow());
-on("backBtn", () => { show("chats"); renderChats(); });
-on("newChatBtn", () => (peer ? show("conv") : show("addcontact")));
-on("addContactBtn", () => show("addcontact"));
-on("mediaBtn", () => show("media"));
-on("addCodeBtn", () => { const i = $("codeInput"); addCode(i ? i.value : ""); });
-on("scanBtn", () => scanQR());
-on("addBack", () => { stopScan(); show("contacts"); });
-on("callBtn", () => { const n = $("callName"); if (n) n.textContent = "Peer " + ((peer && peer.code) || ""); show("call"); if (window.ObscuraCall) window.ObscuraCall.start(); else toast("Call niet beschikbaar"); });
-on("endBtn", () => { if (window.ObscuraCall) window.ObscuraCall.stop(); show("conv"); });
-on("muteBtn", () => { const b = $("muteBtn"); b.textContent = b.textContent === "🔇" ? "🎙" : "🔇"; });
-on("spkBtn", () => { const b = $("spkBtn"); b.classList.toggle("acc"); });
-on("mediaBack", () => show("conv"));
-on("wipeNowBtn", () => { if (confirm("Alles wissen?")) { wipe(); if ("serviceWorker" in navigator) navigator.serviceWorker.getRegistrations().then(rs=>rs.forEach(r=>r.unregister())); try { caches.keys().then(ks=>ks.forEach(k=>caches.delete(k))); } catch(_){} location.reload(); } });
-on("duressSetBtn", () => { const p = prompt("Nieuwe duress-PIN (4-6 cijfers)"); if (!p || p.length < 4) return; localStorage.setItem("obscura.duress", p); const s = $("duressSw"); if (s) s.classList.add("on"); toast("Duress-PIN opgeslagen."); });
-on("duressSw", () => { const s = $("duressSw"); s.classList.toggle("on"); });
-
-// tabs + settings
-document.querySelectorAll("[data-tabs] button").forEach((b) => (b.onclick = () => show(b.dataset.tab)));
-function setTTL(h) { ttlMs = h * 3600_000; const l = $("ttlSet"); if (l) l.textContent = h >= 24 ? h / 24 + " dagen" : (h < 1 ? Math.round(h * 60) + " min" : h + " uur"); document.querySelectorAll("#ttlSeg button").forEach((x) => x.classList.toggle("on", +x.dataset.h === h)); }
-document.querySelectorAll("#ttlSeg button").forEach((b) => (b.onclick = () => setTTL(+b.dataset.h)));
-on("maxSw", () => { const m = $("maxSw"); const isOn = m.classList.toggle("on"); applyMax(isOn); });
-function applyMax(on) {
-  if (on) {
-    if (!localStorage.getItem("obscura.duress")) { const p = prompt("Max-security vereist een duress-PIN. Stel in (4-6 cijfers):"); if (p && p.length >= 4) { localStorage.setItem("obscura.duress", p); const s = $("duressSw"); if (s) s.classList.add("on"); } }
-    ttlMs = 15 * 60_000; setTTL(0.25);
-  } else { ttlMs = 24 * 3600_000; setTTL(24); }
-  localStorage.setItem("obscura.max", on ? "1" : "0");
+  const v = $("scanVid");
+  if (v) {
+    try { v.pause(); } catch (_) {}
+    v.classList.add("hidden");
+  }
 }
-on("notifSw", async () => {
-  const n = $("notifSw");
-  const isOn = n.classList.toggle("on");
-  notifOn = isOn; localStorage.setItem("obscura.notif", isOn ? "1" : "0");
-  if (isOn && "Notification" in window) { try { await Notification.requestPermission(); } catch (_) {} }
-});
 
-// media grid (placeholder encrypted thumbnails)
-const mg = $("mediaGrid");
-if (mg) mg.innerHTML = ["🖼","📄","🎬","🖼","📎","🎵"].map((e)=>`<div class="thumb">${e}</div>`).join("");
-
-// Fresh code + push: drop any old caching SW/caches, then register the
-// push-only SW (no fetch handler → can never serve stale code).
+// service worker: push-only, nooit een fetch-handler (dus nooit oude code)
 if ("serviceWorker" in navigator) {
-  navigator.serviceWorker.getRegistrations()
+  navigator.serviceWorker
+    .getRegistrations()
     .then((rs) => Promise.all(rs.map((r) => r.unregister())))
     .then(() => navigator.serviceWorker.register("sw.js"))
     .catch(() => {});
 }
-try { caches.keys().then((ks) => ks.forEach((k) => caches.delete(k))).catch(() => {}); } catch (_) {}
-console.log("Obscura v11");
+
+// app.js is de enige plek met de identiteit; call.js leunt hierop.
+window.ObscuraApp = {
+  get code() { return vault?.code || null; },
+  get access() { return vault?.access || null; },
+  name: nameOf,
+  api,
+  toast,
+  show,
+  isContact: (code) => Boolean(contactOf(code)),
+  signSignal(obj) {
+    return b64(C.signMessage(identity(), enc.encode(JSON.stringify(obj))));
+  },
+  verifySignal(code, obj, sig) {
+    const contact = contactOf(code);
+    if (!contact) return false;
+    return C.verifyMessage(unb64(contact.sigPub), enc.encode(JSON.stringify(obj)), unb64(sig));
+  },
+  contacts: () => Object.keys(vault?.contacts || {}),
+};
+
+(async () => {
+  if (!C) {
+    toast("Crypto-kern niet geladen");
+    return;
+  }
+  await C.initSodium();
+  if (!localStorage.getItem(STORE)) {
+    show("setup");
+    return;
+  }
+  show("lock");
+})();

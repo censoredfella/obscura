@@ -1,5 +1,5 @@
-// Combined server: embedded PWA + zero-knowledge relay + push worker.
-// Serves the app from WEBFILES (no web/ folder needed on the host).
+// Combined server: ingebakken PWA + zero-knowledge relay + push-herinnering.
+// Serveert de app uit WEBFILES (gegenereerd met `npm run embed`).
 import { createServer } from "node:http";
 import { extname } from "node:path";
 import webpush from "web-push";
@@ -7,13 +7,18 @@ import { createRelayHandler } from "./relay.js";
 import { WEBFILES } from "./webfiles.js";
 
 const PORT = Number(process.env.PORT || 8080);
+const DAY = 24 * 3600_000;
 
-const VAPID = {
-  subject: "mailto:admin@obscura.local",
-  publicKey: process.env.VAPID_PUBLIC || "BIew6rXL4RT0Es2ew6FVOqMjrZ5x9Jr4ug1Gj-m8dOKVcbPQohb83ZJqZn0m_9yVRixy-Q4b_62KP7b-8eAXpIo",
-  privateKey: process.env.VAPID_PRIVATE || "T7o4_LokpM4hLP1w8l43uvfRkPad14swIQaWtvtpMxY",
-};
-webpush.setVapidDetails(VAPID.subject, VAPID.publicKey, VAPID.privateKey);
+// VAPID-keys horen in de omgeving, niet in de repo. Zonder keys draait de app
+// gewoon door, alleen zonder pushherinneringen.
+const VAPID_PUBLIC = process.env.VAPID_PUBLIC || "";
+const VAPID_PRIVATE = process.env.VAPID_PRIVATE || "";
+const pushConfigured = Boolean(VAPID_PUBLIC && VAPID_PRIVATE);
+if (pushConfigured) {
+  webpush.setVapidDetails(process.env.VAPID_SUBJECT || "mailto:admin@obscura.local", VAPID_PUBLIC, VAPID_PRIVATE);
+} else {
+  console.warn("VAPID_PUBLIC/VAPID_PRIVATE niet gezet — pushherinneringen uit");
+}
 
 const MIME: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -27,31 +32,81 @@ const MIME: Record<string, string> = {
   ".ico": "image/x-icon",
 };
 
+// De app gebruikt inline <style> en inline style-attributen; scripts komen
+// uitsluitend van de eigen origin.
+const CSP = [
+  "default-src 'self'",
+  "script-src 'self'",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data: blob:",
+  "media-src 'self' blob:",
+  "connect-src 'self'",
+  "font-src 'self'",
+  "worker-src 'self'",
+  "manifest-src 'self'",
+  "object-src 'none'",
+  "base-uri 'none'",
+  "form-action 'none'",
+  "frame-ancestors 'none'",
+].join("; ");
+
 const relay = createRelayHandler();
-const RELAY_PATHS = ["/register", "/send", "/fetch", "/pubkey", "/blob", "/signal", "/push/subscribe", "/push/unsubscribe", "/turn"];
+const RELAY_PATHS = [
+  "/register",
+  "/send",
+  "/fetch",
+  "/pubkey",
+  "/blob",
+  "/signal",
+  "/push/subscribe",
+  "/push/unsubscribe",
+  "/turn",
+  "/vapid",
+  "/health",
+];
 
 const server = createServer(async (req, res) => {
   const url = new URL(req.url ?? "/", "http://localhost");
   const path = url.pathname;
   if (RELAY_PATHS.includes(path)) return relay.handler(req, res);
-  let key = path === "/" ? "index.html" : path.replace(/^\//, "");
-  const b64 = WEBFILES[key];
-  if (!b64) { res.writeHead(404); return res.end("not found"); }
+
+  const key = path === "/" ? "index.html" : path.replace(/^\//, "");
+  const b64 = Object.prototype.hasOwnProperty.call(WEBFILES, key) ? WEBFILES[key] : undefined;
+  if (!b64) {
+    res.writeHead(404, { "content-type": "text/plain; charset=utf-8" });
+    return res.end("not found");
+  }
   const buf = Buffer.from(b64, "base64");
-  res.writeHead(200, { "content-type": MIME[extname(key)] ?? "application/octet-stream" });
+  const isHtml = key.endsWith(".html");
+  res.writeHead(200, {
+    "content-type": MIME[extname(key)] ?? "application/octet-stream",
+    "content-security-policy": CSP,
+    "x-content-type-options": "nosniff",
+    "referrer-policy": "no-referrer",
+    "permissions-policy": "camera=(self), microphone=(self), geolocation=()",
+    "cross-origin-opener-policy": "same-origin",
+    // Geen lange caching: een oude app.js of bundel mag nooit blijven hangen.
+    "cache-control": isHtml ? "no-store" : "no-cache",
+    "content-length": String(buf.length),
+  });
   res.end(buf);
 });
 
-const DAY = 24 * 3600_000;
 async function pushDue() {
+  if (!pushConfigured) return;
   const now = Date.now();
   for (const [, rec] of relay.store.push) {
     if (now - rec.lastSeen >= 5 * DAY && now - rec.lastNotified >= 6 * DAY) {
-      try { await webpush.sendNotification(rec.subscription, JSON.stringify({ type: "reminder" })); rec.lastNotified = now; } catch {}
+      try {
+        await webpush.sendNotification(rec.subscription, JSON.stringify({ type: "reminder" }));
+        rec.lastNotified = now;
+      } catch {
+        /* abonnement verlopen */
+      }
     }
   }
 }
 setInterval(pushDue, 6 * 3600_000).unref?.();
 setTimeout(pushDue, 5000).unref?.();
 
-server.listen(PORT, () => console.log(`Obscura combined (embedded app + relay + push) on http://localhost:${PORT}`));
+server.listen(PORT, () => console.log(`Obscura combined (app + relay + push) op http://localhost:${PORT}`));

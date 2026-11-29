@@ -4,9 +4,24 @@ services:
     runtime: node
     plan: free
     buildCommand: npm install
-    startCommand: npx tsx combined.ts
+    startCommand: npm start
     envVars:
+      # Geheimen horen hier niet in de repo. Zet ze in het Render-dashboard
+      # (Environment) of laat Render ze bij de eerste deploy vragen.
+      # Genereer nieuwe pushsleutels met: npx web-push generate-vapid-keys
       - key: VAPID_PUBLIC
-        value: BIew6rXL4RT0Es2ew6FVOqMjrZ5x9Jr4ug1Gj-m8dOKVcbPQohb83ZJqZn0m_9yVRixy-Q4b_62KP7b-8eAXpIo
+        sync: false
       - key: VAPID_PRIVATE
-        value: T7o4_LokpM4hLP1w8l43uvfRkPad14swIQaWtvtpMxY
+        sync: false
+      - key: VAPID_SUBJECT
+        sync: false
+      # TURN voor bellen tussen verschillende netwerken (zie README).
+      - key: TURN_URLS
+        sync: false
+      - key: TURN_SECRET
+        sync: false
+      - key: TURN_TTL_SECONDS
+        sync: false
+      # De publieke origin van de app, voor de same-origin-check.
+      - key: PUBLIC_ORIGIN
+        value: https://obscura-mzc4.onrender.com

@@ -1,4 +1,4 @@
-var QRCodeLib = (() => {
+(() => {
   var __create = Object.create;
   var __defProp = Object.defineProperty;
   var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -2103,7 +2103,7 @@ var QRCodeLib = (() => {
     }
   });
 
-  // web/qr-entry.js
+  // src/qr/browser-entry.ts
   var import_qrcode = __toESM(require_browser(), 1);
   window.QRCodeLib = import_qrcode.default;
 })();

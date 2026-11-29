@@ -1,0 +1,131 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import type { AddressInfo } from "node:net";
+import { createRelay, type RelayOptions } from "../relay.js";
+
+const KEY_A = "a".repeat(64);
+const KEY_B = "b".repeat(64);
+const head = (key?: string) => ({
+  "content-type": "application/json",
+  ...(key ? { "x-access-key": key } : {}),
+});
+
+async function start(opts: RelayOptions = {}) {
+  const relay = createRelay({ rateLimit: 0, ...opts });
+  await new Promise<void>((resolve) => relay.server.listen(0, "127.0.0.1", resolve));
+  const { port } = relay.server.address() as AddressInfo;
+  return { ...relay, base: `http://127.0.0.1:${port}` };
+}
+
+async function register(base: string, userId: string, accessKey: string) {
+  return fetch(`${base}/register`, {
+    method: "POST",
+    headers: head(),
+    body: JSON.stringify({
+      userId,
+      accessKey,
+      pubkey: "pub-" + userId,
+      bundle: JSON.stringify({ spk: "x", opk: "y", sig: "z", sigPub: "w" }),
+    }),
+  });
+}
+
+const blob = Buffer.alloc(1024, 7).toString("base64");
+
+test("registreren, verzenden en ophalen met cursor", async (t) => {
+  const r = await start();
+  t.after(() => r.close());
+
+  assert.equal((await register(r.base, "alice1", KEY_A)).status, 200);
+  assert.equal((await register(r.base, "bobby1", KEY_B)).status, 200);
+
+  const send = await fetch(`${r.base}/send`, {
+    method: "POST",
+    headers: head(KEY_A),
+    body: JSON.stringify({ to: "bobby1", header: "h", blob }),
+  });
+  assert.equal(send.status, 200);
+
+  const first = await (await fetch(`${r.base}/fetch`, { headers: head(KEY_B) })).json();
+  assert.equal(first.messages.length, 1);
+  assert.equal(first.cursor, 1);
+
+  const again = await (await fetch(`${r.base}/fetch?since=${first.cursor}`, { headers: head(KEY_B) })).json();
+  assert.equal(again.messages.length, 0, "cursor voorkomt dubbel afleveren");
+});
+
+test("accessKey in de querystring wordt niet geaccepteerd", async (t) => {
+  const r = await start();
+  t.after(() => r.close());
+  await register(r.base, "alice1", KEY_A);
+  const res = await fetch(`${r.base}/fetch?accessKey=${KEY_A}`);
+  assert.equal(res.status, 401);
+});
+
+test("een bestaande code kan niet door iemand anders worden overgenomen", async (t) => {
+  const r = await start();
+  t.after(() => r.close());
+  assert.equal((await register(r.base, "slachtoffer", KEY_A)).status, 200);
+  const hijack = await register(r.base, "slachtoffer", KEY_B);
+  assert.equal(hijack.status, 409);
+  const still = await (await fetch(`${r.base}/pubkey?userId=slachtoffer`)).json();
+  assert.equal(still.pubkey, "pub-slachtoffer");
+});
+
+test("berichten verlopen na de TTL", async (t) => {
+  let clock = 1_000_000;
+  const r = await start({ now: () => clock });
+  t.after(() => r.close());
+  await register(r.base, "alice1", KEY_A);
+  await register(r.base, "bobby1", KEY_B);
+  await fetch(`${r.base}/send`, {
+    method: "POST",
+    headers: head(KEY_A),
+    body: JSON.stringify({ to: "bobby1", header: "h", blob, ttlMs: 1000 }),
+  });
+  clock += 2000;
+  const res = await (await fetch(`${r.base}/fetch`, { headers: head(KEY_B) })).json();
+  assert.equal(res.messages.length, 0);
+});
+
+test("blob moet exact BUCKET bytes zijn", async (t) => {
+  const r = await start();
+  t.after(() => r.close());
+  await register(r.base, "alice1", KEY_A);
+  await register(r.base, "bobby1", KEY_B);
+  const res = await fetch(`${r.base}/send`, {
+    method: "POST",
+    headers: head(KEY_A),
+    body: JSON.stringify({ to: "bobby1", header: "h", blob: Buffer.alloc(10).toString("base64") }),
+  });
+  assert.equal(res.status, 400);
+});
+
+test("rate limiting grijpt in", async (t) => {
+  const r = await start({ rateLimit: 3 });
+  t.after(() => r.close());
+  const codes: number[] = [];
+  for (let i = 0; i < 5; i++) codes.push((await fetch(`${r.base}/health`)).status);
+  assert.equal(codes.filter((c) => c === 429).length, 2);
+});
+
+test("/turn levert een bruikbare ijs-configuratie", async (t) => {
+  const r = await start();
+  t.after(() => r.close());
+  const turn = await (await fetch(`${r.base}/turn`)).json();
+  assert.ok(Array.isArray(turn.urls) && turn.urls.length > 0);
+  assert.ok(typeof turn.username === "string");
+  assert.ok(typeof turn.credential === "string");
+});
+
+test("onbekende ontvanger wordt niet geaccepteerd", async (t) => {
+  const r = await start();
+  t.after(() => r.close());
+  await register(r.base, "alice1", KEY_A);
+  const res = await fetch(`${r.base}/send`, {
+    method: "POST",
+    headers: head(KEY_A),
+    body: JSON.stringify({ to: "bestaatniet", header: "h", blob }),
+  });
+  assert.equal(res.status, 404);
+});

@@ -1,76 +1,103 @@
-# PrivApp — privacy-first E2E messenger (foundation)
+# Obscura
 
-A zero-knowledge, end-to-end-encrypted messaging foundation for iOS, built from
-the crypto up. This repository contains a **working, tested crypto core + relay
-server** (TypeScript/Node) and a **Swift/CryptoKit reference port** plus an iOS
-app scaffold. It is a foundation, not a finished App Store product — see
-`docs/ROADMAP.md`.
+Privacy-first end-to-end-encrypted messenger: installable PWA, zero-knowledge relay
+and web-push in one Node process (`combined.ts`).
 
-## What works here (tested — 32/32 green)
-- **Crypto core** (`src/crypto/protocol.ts`): X3DH + Double Ratchet, HKDF-SHA256,
-  X25519, ChaCha20-Poly1305 (byte-compatible with CryptoKit). 6 tests.
-- **Relay server** (`src/server/relay.ts`): zero-knowledge, **sealed sender**
-  (sender never stored), **recipient blinding** via random queue-id, **fixed-size
-  padding** enforced, deliver-once, expiring messages. 4 tests.
-- **Wire padding** (`src/wire.ts`): length-hiding fixed-bucket transport. 3 tests.
-- **At-rest vault** (`src/store/vault.ts`): scrypt + AES-256-GCM, duress PIN,
-  inactivity wipe, **max-security profile** (15-min wipe). 7 tests.
-- **Cover traffic** (`src/cover.ts`) + **disappearing-messages manager**
-  (`src/disappearing.ts`) with an injectable clock. 5 tests.
-- **Message queue** (`src/client/queue.ts`) — dedupe/order/ack. 3 tests.
-- **WebRTC call layer** (`ios/PrivApp/WebRTC.swift`) — reference.
-- **Client integration** (`src/client/messenger.ts`) — relay+queue+vault+disappearing. 2 tests.
-- **Multi-device** (`src/multidevice.ts`) — per-device ratchet fan-out. 2 tests.
-- **Swift reference**: `swift/Protocol.swift`, `ios/PrivApp/` (incl. SQLCipher,
-  ConversationView, MediaStore).
-- **Brand**: `brand/` (Obscura logo + wordmark, SVG + 1024 PNG).
+De relay is een **doorgeefluik, geen archief**: berichten wachten er alleen tot ze
+bezorgd zijn en verlopen daarna. Er is geen account, geen geschiedenis en geen
+koppeling met een e-mailadres of telefoonnummer.
 
-## Web demo / PWA (no Mac needed — test on iPhone today)
-`web/` is a installable PWA with **real E2E encryption** (Web Crypto: ECDH +
-HKDF-SHA256 + AES-256-GCM, demo profile). Test it on your iPhone:
-1. Serve `web/` over HTTPS (any static host, or `npx serve web`).
-2. Open the URL in Safari → Share → **Add to Home Screen**.
-3. Open the app **twice (two tabs)**; they auto-connect and you can chat E2E,
-   with disappearing messages, lock, and a duress-PIN that wipes + shows a decoy.
-> The PWA uses the **same X3DH + Double Ratchet core** as iOS/server
-> (`web/core.bundle.js` is bundled from `src/crypto/protocol.ts`). The call screen
-> uses a real WebRTC data channel (DTLS). Hosting steps: `docs/HOSTING.md`.
+## Snel starten
 
-## Run the tests
 ```bash
 npm install
-npx tsx --test test/*.test.ts
+npm start          # http://localhost:8080
 ```
 
-## Layout
-```
-src/crypto/protocol.ts   X3DH + Double Ratchet (the heart)
-src/server/relay.ts      zero-knowledge relay
-src/store/vault.ts       at-rest vault + duress/inactivity wipe
-test/                    crypto + relay + vault tests (15)
-swift/Protocol.swift     CryptoKit reference port (not compiled here)
-ios/PrivApp/             SwiftUI app scaffold + SQLCipher store (reference)
-brand/                   Obscura logo + wordmark (SVG + PNG)
-docs/THREAT_MODEL.md     what it protects / does not
-docs/ARCHITECTURE.md     components + message flow
-docs/DURESS.md           duress / theft / coercion model
-docs/BRAND.md            name + App Store distribution
-docs/ROADMAP.md          phased plan to a paid launch
-```
+Node 20+. De app is een PWA: open hem op een telefoon en zet hem op het
+beginscherm. Kies een 6-cijferige PIN; die PIN ontgrendelt de versleutelde kluis
+op het toestel (zonder PIN is er geen herstel).
 
-## Design promises
-- The server never sees plaintext or keys — a full server compromise leaks only
-  ciphertext + routing metadata.
-- Forward secrecy + post-compromise security per message.
-- No backdoor, no operator access, no lawful-access path.
-- At-rest: Keychain/Secure Enclave + SQLCipher (iOS), inactivity wipe, duress PIN.
+## Scripts
 
-## Honest limits
-- Nothing is "unbreakable"; the endpoint and the user are the weak links.
-- Cross-platform AEAD must be aligned (TS uses XChaCha20; CryptoKit reference
-  uses ChaCha20-Poly1305). Pick one before shipping.
-- iOS build/signing requires a Mac + Xcode + Apple Developer account.
-- A paid launch requires an independent security audit (Phase 4).
+| Script | Wat het doet |
+| --- | --- |
+| `npm start` | server starten (app + relay + push) |
+| `npm run dev` | idem, met herstart bij wijzigingen |
+| `npm run build:core` | `src/crypto` → `core.bundle.js` (esbuild) |
+| `npm run build:qr` | `src/qr` → `qrcode.bundle.js` |
+| `npm run embed` | `webfiles.ts` opnieuw genereren uit de bestanden in de repo |
+| `npm run build` | alle drie hierboven |
+| `npm test` | 16 tests (crypto, ratchet, relay, TTL, rate limit) |
+
+**Belangrijk:** de server serveert de app uit `webfiles.ts`. Na een wijziging aan
+`app.js`, `call.js` of `index.html` dus `npm run embed` (of `npm run build`) en
+opnieuw starten.
+
+## Omgevingsvariabelen
+
+| Variabele | Nodig voor |
+| --- | --- |
+| `PORT` | poort (standaard 8080) |
+| `PUBLIC_ORIGIN` | publieke origin van de app, voor de same-origin-check achter een proxy |
+| `VAPID_PUBLIC`, `VAPID_PRIVATE`, `VAPID_SUBJECT` | web push (`npx web-push generate-vapid-keys`) |
+| `TURN_URLS` | kommagescheiden ICE-urls, bijv. `turn:1.2.3.4:3478,turns:turn.example.com:5349` |
+| `TURN_SECRET` | coturn `static-auth-secret`; de relay deelt dan kortlevende inloggegevens uit |
+| `TURN_USER`, `TURN_PASS` | alternatief voor een vaste TURN-login (zonder `TURN_SECRET`) |
+| `TURN_TTL_SECONDS` | geldigheid van de TURN-inloggegevens (standaard 3600) |
+
+Zonder `TURN_*` gebruikt de relay een publieke STUN/TURN-fallback, zodat bellen
+tussen netwerken in ieder geval werkt. Voor echte privacy zet je je eigen TURN
+(`turnserver.conf` staat klaar, met `use-auth-secret`).
+
+> De VAPID-keys die eerder in deze repo stonden, zijn openbaar geworden. Genereer
+> nieuwe en zet ze als omgevingsvariabele; de oude zijn onbruikbaar gemaakt.
+
+## Hoe het werkt
+
+- **Identiteit**: X25519-sleutelpaar op het toestel. Deelbare code is
+  `OB1:<base64url>` met daarin de code, de publieke identiteit, de signed prekey,
+  de one-time prekey en de handtekening. Een korte code werkt ook, maar alleen
+  als die persoon op dat moment geregistreerd is.
+- **Handshake**: X3DH, daarna Double Ratchet. De handtekening op de prekey wordt
+  **geverifieerd** voordat er een sessie ontstaat, dus de relay kan zich er niet
+  tussen zetten.
+- **Berichten**: ChaCha20-Poly1305 met de header en de X3DH-`associatedData` als
+  AEAD-data; de plaintext wordt binair opgevuld, zodat elke blob precies 1024
+  bytes is en de lengte niets verraadt. De relay ziet nooit de afzender.
+- **Op het toestel**: één AES-256-GCM-blob (`obscura.vault.v2`) met een sleutel
+  uit PBKDF2-SHA256 (310k iteraties) over je PIN. Contacten, identiteit en
+  ratchet-sessies staan daarin. Berichten zelf staan alleen in het geheugen en
+  verdwijnen na de ingestelde tijd.
+- **Bellen**: WebRTC (DTLS-SRTP) met signalering via de relay. De beller is
+  ondertekend, dus een inkomend gesprek kan niet vervalst worden. Inkomende
+  gesprekken hebben een eigen scherm met opnemen/weigeren.
+- **Wissen**: "Wis alle data nu" en de duress-PIN verwijderen de kluis, de
+  caches, de service worker en het pushabonnement van dit toestel.
+
+## Wat er (nog) niet is
+
+- **Bijlagen/media**: de oude media-tab was een placeholder en is verwijderd.
+  Spraakberichten werken wel (versleuteld via `/blob`).
+- **One-time prekey-rotatie**: de bundel wordt één keer gemaakt en hergebruikt.
+- **Native app**: een PWA kan geen USB-debugging blokkeren, geen "alleen veilig
+  opladen" afdwingen en geen gegevens buiten de browserprofiel-map ontoegankelijk
+  maken. Dat is OS-werk (GrapheneOS-achtig), geen webapp-werk. Zie `AUDIT.md`.
+- **iOS**: achtergrondmeldingen en pushgedrag verschillen per iOS-versie; getest
+  in Chromium, niet op een echte iPhone.
+
+## Deploy
+
+- **Render**: `render.yaml` (`npm install` + `npm start`), env vars in het dashboard.
+- **Docker**: `docker build -t obscura . && docker run -p 8080:8080 --env-file .env obscura`.
+- **Fly.io**: `fly.toml` + de Dockerfile.
+
+## Status
+
+De crypto-broncode staat weer in `src/crypto` (de bundel was de enige bron), er
+zijn 16 tests en de beveiligingsbevindingen uit `AUDIT.md` zijn voor het grootste
+deel opgelost. Zie `AUDIT.md` voor wat precies wel en niet is gedaan.
 
 ## License
-See `LICENSE` (this foundation is provided as-is for a legitimate privacy app).
+
+See `LICENSE`.

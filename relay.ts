@@ -1,27 +1,32 @@
-// Zero-knowledge relay with sealed sender + recipient blinding + padding.
+// Zero-knowledge relay: het doorgeefluik, geen archief.
 //
-// Stores (all a full compromise yields):
-//   - users:     userId -> { pubkey, tokenHash, queueId, bundle }
-//   - queues:    set of valid queueIds (random, not derived from userId)
-//   - messages:  { id, toQueue, header, blob, expiresAt }   (1024-byte padded)
-//   - blobs:     { id, toQueue, data, expiresAt }           (large E2E attachments)
-//   - signals:   { id, toQueue, data, expiresAt }           (WebRTC signalling)
+// Bewaart per ontvanger alleen wat onderweg is, met een korte TTL:
+//   users    code -> { pubkey, bundle, tokenHash, queueId }   (queueId is random, nooit publiek)
+//   messages { seq, toQueue, header, blob, expiresAt }        (altijd BUCKET bytes, gepad)
+//   blobs    { toQueue, data, expiresAt }                     (versleutelde bijlagen/memo's)
+//   signals  { toQueue, data, expiresAt }                     (WebRTC-signalering, 2 min)
+//   push     code -> { subscription, lastSeen, lastNotified }  (wekelijkse herinnering)
 //
-// Sealed sender: the sender is NEVER recorded. Recipient blinding: routing is by
-// random queueId. Padding: transport blob is a fixed bucket (length hidden).
-
+// Er is geen geschiedenis, geen logboek en geen koppeling met een e-mailadres of
+// telefoonnummer. Na een herstart is alles weg — dat is de bedoeling.
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { BUCKET } from "./wire.js";
 
-interface UserRec {
+const MAX_JSON = 64 * 1024;
+const MAX_BLOB = 4 * 1024 * 1024;
+const DAY = 24 * 3600_000;
+
+export interface UserRec {
   pubkey: string;
+  bundle: string;
   tokenHash: string;
   queueId: string;
-  bundle?: string;
+  lastSeen: number;
 }
 interface StoredMessage {
   id: string;
+  seq: number;
   toQueue: string;
   header: string;
   blob: string;
@@ -38,23 +43,79 @@ interface PushRec {
   lastSeen: number;
   lastNotified: number;
 }
-interface Store {
+export interface Store {
   users: Map<string, UserRec>;
   tokenIndex: Map<string, string>;
   queues: Set<string>;
   messages: StoredMessage[];
   blobs: StoredBlob[];
   signals: StoredBlob[];
-  push: Map<string, PushRec>; // userId -> push subscription + activity
+  push: Map<string, PushRec>;
+  seq: number;
+}
+
+export interface RelayOptions {
+  sweepMs?: number;
+  now?: () => number;
+  bucket?: number;
+  /** Maximale berichten per IP per minuut (0 = uit). */
+  rateLimit?: number;
 }
 
 function hashToken(token: string): string {
   return createHash("sha256").update(token).digest("hex");
 }
+function safeEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
 
-export function createRelayHandler(opts: { sweepMs?: number; now?: () => number; bucket?: number } = {}) {
+/** Kortlevende TURN-credentials (coturn REST-auth) of een vaste configuratie. */
+function turnCredentials() {
+  const ttl = Number(process.env.TURN_TTL_SECONDS || 3600);
+  const secret = process.env.TURN_SECRET || "";
+  const urls = (process.env.TURN_URLS || process.env.TURN_URL || "")
+    .split(",")
+    .map((u) => u.trim())
+    .filter(Boolean);
+
+  if (secret && urls.length) {
+    const expires = Math.floor(Date.now() / 1000) + ttl;
+    const username = `${expires}:obscura`;
+    const credential = createHmac("sha1", secret).update(username).digest("base64");
+    return { urls, username, credential, ttl };
+  }
+  if (urls.length) {
+    return {
+      urls,
+      username: process.env.TURN_USER || "",
+      credential: process.env.TURN_PASS || "",
+      ttl,
+    };
+  }
+  // Fallback: publieke STUN + gratis TURN-relay, zodat bellen tussen netwerken
+  // werkt zonder eigen infra. Media blijft end-to-end versleuteld (DTLS-SRTP);
+  // de relay ziet alleen versleutelde pakketten. Zet TURN_* voor eigen infra.
+  return {
+    urls: [
+      "stun:stun.l.google.com:19302",
+      "stun:stun.cloudflare.com:3478",
+      "turn:openrelay.metered.ca:80",
+      "turn:openrelay.metered.ca:443",
+      "turns:openrelay.metered.ca:443",
+    ],
+    username: "openrelayproject",
+    credential: "openrelayproject",
+    ttl,
+  };
+}
+
+export function createRelayHandler(opts: RelayOptions = {}) {
   const now = opts.now ?? Date.now;
   const bucket = opts.bucket ?? BUCKET;
+  const rateLimit = opts.rateLimit ?? 600;
   const store: Store = {
     users: new Map(),
     tokenIndex: new Map(),
@@ -63,7 +124,9 @@ export function createRelayHandler(opts: { sweepMs?: number; now?: () => number;
     blobs: [],
     signals: [],
     push: new Map(),
+    seq: 0,
   };
+  const hits = new Map<string, { count: number; reset: number }>();
 
   function purge() {
     const t = now();
@@ -71,153 +134,228 @@ export function createRelayHandler(opts: { sweepMs?: number; now?: () => number;
     store.blobs = store.blobs.filter((m) => m.expiresAt > t);
     store.signals = store.signals.filter((m) => m.expiresAt > t);
   }
-  function auth(token: unknown): string | null {
-    if (typeof token !== "string") return null;
+
+  function auth(req: IncomingMessage): string | null {
+    const raw = req.headers["x-access-key"];
+    const token = Array.isArray(raw) ? raw[0] : raw;
+    if (typeof token !== "string" || token.length < 16 || token.length > 256) return null;
     return store.tokenIndex.get(hashToken(token)) ?? null;
   }
-  function readBody(req: IncomingMessage): Promise<string> {
+  function queueOf(userId: string): string | null {
+    return store.users.get(userId)?.queueId ?? null;
+  }
+  function readBody(req: IncomingMessage, max: number): Promise<string> {
     return new Promise((resolve, reject) => {
-      let d = "";
-      req.on("data", (c) => (d += c));
-      req.on("end", () => resolve(d));
+      let size = 0;
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => {
+        size += c.length;
+        if (size > max) {
+          reject(Object.assign(new Error("payload te groot"), { status: 413 }));
+          req.destroy();
+          return;
+        }
+        chunks.push(c);
+      });
+      req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
       req.on("error", reject);
     });
   }
   function json(res: ServerResponse, code: number, body: unknown) {
-    res.writeHead(code, { "content-type": "application/json" });
+    res.writeHead(code, {
+      "content-type": "application/json",
+      "cache-control": "no-store",
+      "x-content-type-options": "nosniff",
+    });
     res.end(JSON.stringify(body));
   }
-  function queueOf(token: unknown): string | null {
-    const uid = auth(token);
-    if (!uid) return null;
-    return store.users.get(uid)?.queueId ?? null;
+  function limited(ip: string): boolean {
+    if (!rateLimit) return false;
+    const t = now();
+    const rec = hits.get(ip);
+    if (!rec || rec.reset < t) {
+      hits.set(ip, { count: 1, reset: t + 60_000 });
+      return false;
+    }
+    rec.count++;
+    return rec.count > rateLimit;
+  }
+  const allowedOrigins = (process.env.PUBLIC_ORIGIN || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  function sameOrigin(req: IncomingMessage): boolean {
+    const origin = req.headers.origin;
+    if (!origin) return true; // curl / native app
+    if (allowedOrigins.includes(origin)) return true;
+    let host: string;
+    try {
+      host = new URL(origin).host;
+    } catch {
+      return false;
+    }
+    const candidates = [req.headers.host, req.headers["x-forwarded-host"]]
+      .flat()
+      .filter((h): h is string => typeof h === "string" && h.length > 0);
+    if (candidates.includes(host)) return true;
+    // Achter een proxy die Host herschrijft: PUBLIC_ORIGIN zetten.
+    console.warn(`cross-origin geweigerd: origin=${origin} host=${req.headers.host} xfh=${req.headers["x-forwarded-host"] ?? "-"}`);
+    return false;
   }
 
   const handler = async (req: IncomingMessage, res: ServerResponse) => {
     try {
       const url = new URL(req.url ?? "/", "http://localhost");
       const path = url.pathname;
+      const ip = (req.socket.remoteAddress || "?").toString();
 
+      if (req.method === "POST" && !sameOrigin(req)) return json(res, 403, { error: "cross-origin" });
+      if (limited(ip)) {
+        res.setHeader("retry-after", "60");
+        return json(res, 429, { error: "te veel verzoeken" });
+      }
+      if (path === "/health") {
+        purge();
+        return json(res, 200, { ok: true, uptime: Math.round(process.uptime()) });
+      }
+
+      // Registratie: één code hoort bij één identiteit. Herregistratie met een
+      // andere accessKey wordt geweigerd, anders kan iedereen die je code kent
+      // jouw sleutels vervangen (MITM).
       if (req.method === "POST" && path === "/register") {
-        const b = JSON.parse((await readBody(req)) || "{}");
+        const b = JSON.parse((await readBody(req, MAX_JSON)) || "{}");
         if (typeof b.userId !== "string" || typeof b.pubkey !== "string" || typeof b.accessKey !== "string") {
-          return json(res, 400, { error: "userId, pubkey, accessKey required" });
+          return json(res, 400, { error: "userId, pubkey, accessKey vereist" });
         }
-        const queueId = typeof b.queueId === "string" ? b.queueId : randomBytes(16).toString("hex");
+        if (b.userId.length < 4 || b.userId.length > 64) return json(res, 400, { error: "ongeldige code" });
+        if (b.accessKey.length < 32 || b.accessKey.length > 256) return json(res, 400, { error: "ongeldige accessKey" });
+        if (b.pubkey.length > 512) return json(res, 400, { error: "ongeldige pubkey" });
+
         const th = hashToken(b.accessKey);
+        const existing = store.users.get(b.userId);
+        if (existing && !safeEqual(existing.tokenHash, th)) {
+          return json(res, 409, { error: "code is al in gebruik" });
+        }
+        const queueId = existing?.queueId ?? randomBytes(16).toString("hex");
         store.users.set(b.userId, {
           pubkey: b.pubkey,
+          bundle: typeof b.bundle === "string" ? b.bundle.slice(0, 4096) : "",
           tokenHash: th,
           queueId,
-          bundle: typeof b.bundle === "string" ? b.bundle : "",
+          lastSeen: now(),
         });
         store.tokenIndex.set(th, b.userId);
         store.queues.add(queueId);
         const pr = store.push.get(b.userId);
         if (pr) pr.lastSeen = now();
-        return json(res, 200, { ok: true, queueId });
+        return json(res, 200, { ok: true });
       }
 
       if (req.method === "POST" && path === "/send") {
-        const b = JSON.parse((await readBody(req)) || "{}");
-        if (!auth(b.accessKey)) return json(res, 401, { error: "unauthorized" });
-        if (typeof b.toQueue !== "string" || typeof b.header !== "string" || typeof b.blob !== "string") {
-          return json(res, 400, { error: "toQueue, header, blob required" });
+        const uid = auth(req);
+        if (!uid) return json(res, 401, { error: "unauthorized" });
+        const b = JSON.parse((await readBody(req, MAX_JSON)) || "{}");
+        const to = typeof b.to === "string" ? store.users.get(b.to) : undefined;
+        if (!to) return json(res, 404, { error: "onbekende ontvanger" });
+        if (typeof b.header !== "string" || typeof b.blob !== "string") {
+          return json(res, 400, { error: "header en blob vereist" });
         }
-        if (!store.queues.has(b.toQueue)) return json(res, 404, { error: "unknown queue" });
+        if (b.header.length > 512) return json(res, 400, { error: "header te groot" });
         const raw = Buffer.from(b.blob, "base64");
-        if (raw.length !== bucket) {
-          return json(res, 400, { error: `blob must be padded to ${bucket} bytes` });
-        }
-        const ttlMs = Number.isFinite(b.ttlMs) && b.ttlMs > 0 ? Math.min(b.ttlMs, 7 * 24 * 3600_000) : 24 * 3600_000;
+        if (raw.length !== bucket) return json(res, 400, { error: `blob moet ${bucket} bytes zijn` });
+        const ttlMs = Number.isFinite(b.ttlMs) && b.ttlMs > 0 ? Math.min(b.ttlMs, 7 * DAY) : DAY;
         purge();
-        store.messages.push({ id: randomUUID(), toQueue: b.toQueue, header: b.header, blob: b.blob, expiresAt: now() + ttlMs });
+        store.messages.push({
+          id: randomUUID(),
+          seq: ++store.seq,
+          toQueue: to.queueId,
+          header: b.header,
+          blob: b.blob,
+          expiresAt: now() + ttlMs,
+        });
         return json(res, 200, { ok: true });
       }
 
       if (req.method === "GET" && path === "/fetch") {
-        const uid = auth(url.searchParams.get("accessKey"));
+        const uid = auth(req);
         if (!uid) return json(res, 401, { error: "unauthorized" });
         const rec = store.users.get(uid)!;
-        const peek = url.searchParams.get("peek") === "1";
+        const since = Number(url.searchParams.get("since") || 0);
         purge();
+        rec.lastSeen = now();
         const pr = store.push.get(uid);
         if (pr) pr.lastSeen = now();
         const out = store.messages
-          .filter((m) => m.toQueue === rec.queueId)
-          .map((m) => ({ id: m.id, header: m.header, blob: m.blob, expiresAt: m.expiresAt }));
-        if (!peek) store.messages = store.messages.filter((m) => m.toQueue !== rec.queueId);
-        return json(res, 200, { messages: out });
+          .filter((m) => m.toQueue === rec.queueId && m.seq > since)
+          .map((m) => ({ id: m.id, seq: m.seq, header: m.header, blob: m.blob, expiresAt: m.expiresAt }));
+        return json(res, 200, { messages: out, cursor: out.length ? out[out.length - 1].seq : since });
       }
 
       if (req.method === "GET" && path === "/pubkey") {
-        const uid = url.searchParams.get("userId");
-        const rec = uid ? store.users.get(uid) : undefined;
-        if (!rec) return json(res, 404, { error: "unknown user" });
-        return json(res, 200, { userId: uid, pubkey: rec.pubkey, bundle: rec.bundle ?? "" });
+        const userId = url.searchParams.get("userId");
+        const rec = userId ? store.users.get(userId) : undefined;
+        if (!rec) return json(res, 404, { error: "onbekende code" });
+        return json(res, 200, { userId, pubkey: rec.pubkey, bundle: rec.bundle });
       }
 
-      // Large E2E attachments (already-encrypted blobs; server sees ciphertext).
       if (req.method === "POST" && path === "/blob") {
-        const b = JSON.parse((await readBody(req)) || "{}");
-        if (!auth(b.accessKey)) return json(res, 401, { error: "unauthorized" });
-        if (typeof b.toQueue !== "string" || typeof b.data !== "string") {
-          return json(res, 400, { error: "toQueue, data required" });
-        }
-        if (!store.queues.has(b.toQueue)) return json(res, 404, { error: "unknown queue" });
-        if (b.data.length > 4_000_000) return json(res, 400, { error: "blob too large" });
-        const ttlMs = Number.isFinite(b.ttlMs) && b.ttlMs > 0 ? Math.min(b.ttlMs, 7 * 24 * 3600_000) : 24 * 3600_000;
+        const uid = auth(req);
+        if (!uid) return json(res, 401, { error: "unauthorized" });
+        const b = JSON.parse((await readBody(req, MAX_BLOB)) || "{}");
+        const to = typeof b.to === "string" ? store.users.get(b.to) : undefined;
+        if (!to) return json(res, 404, { error: "onbekende ontvanger" });
+        if (typeof b.data !== "string") return json(res, 400, { error: "data vereist" });
+        if (b.data.length > MAX_BLOB) return json(res, 400, { error: "blob te groot" });
+        const ttlMs = Number.isFinite(b.ttlMs) && b.ttlMs > 0 ? Math.min(b.ttlMs, 7 * DAY) : DAY;
         purge();
         const id = randomUUID();
-        store.blobs.push({ id, toQueue: b.toQueue, data: b.data, expiresAt: now() + ttlMs });
+        store.blobs.push({ id, toQueue: to.queueId, data: b.data, expiresAt: now() + ttlMs });
         return json(res, 200, { ok: true, id });
       }
 
       if (req.method === "GET" && path === "/blob") {
-        const uid = auth(url.searchParams.get("accessKey"));
+        const uid = auth(req);
         if (!uid) return json(res, 401, { error: "unauthorized" });
         const rec = store.users.get(uid)!;
         const id = url.searchParams.get("id");
         purge();
-        const out = store.blobs
-          .filter((m) => m.toQueue === rec.queueId && (!id || m.id === id))
-          .map((m) => ({ id: m.id, data: m.data, expiresAt: m.expiresAt }));
-        return json(res, 200, { blobs: out });
+        const hit = store.blobs.find((m) => m.toQueue === rec.queueId && (!id || m.id === id));
+        if (!hit) return json(res, 404, { error: "blob verlopen" });
+        store.blobs = store.blobs.filter((m) => m.id !== hit.id); // eenmalig ophalen
+        return json(res, 200, { id: hit.id, data: hit.data });
       }
 
-      // WebRTC signalling (SDP/ICE). Metadata only; media stays DTLS-SRTP.
+      // WebRTC-signalering (SDP/ICE). Alleen metadata; media blijft DTLS-SRTP.
       if (req.method === "POST" && path === "/signal") {
-        const b = JSON.parse((await readBody(req)) || "{}");
-        if (!auth(b.accessKey)) return json(res, 401, { error: "unauthorized" });
-        if (typeof b.toQueue !== "string" || typeof b.data !== "string") {
-          return json(res, 400, { error: "toQueue, data required" });
-        }
-        if (!store.queues.has(b.toQueue)) return json(res, 404, { error: "unknown queue" });
-        if (b.data.length > 200_000) return json(res, 400, { error: "signal too large" });
+        const uid = auth(req);
+        if (!uid) return json(res, 401, { error: "unauthorized" });
+        const b = JSON.parse((await readBody(req, MAX_JSON)) || "{}");
+        const to = typeof b.to === "string" ? store.users.get(b.to) : undefined;
+        if (!to) return json(res, 404, { error: "onbekende ontvanger" });
+        if (typeof b.data !== "string") return json(res, 400, { error: "data vereist" });
+        if (b.data.length > 200_000) return json(res, 400, { error: "signaal te groot" });
         purge();
-        store.signals.push({ id: randomUUID(), toQueue: b.toQueue, data: b.data, expiresAt: now() + 120_000 });
+        store.signals.push({ id: randomUUID(), toQueue: to.queueId, data: b.data, expiresAt: now() + 120_000 });
         return json(res, 200, { ok: true });
       }
 
       if (req.method === "GET" && path === "/signal") {
-        const uid = auth(url.searchParams.get("accessKey"));
+        const uid = auth(req);
         if (!uid) return json(res, 401, { error: "unauthorized" });
         const rec = store.users.get(uid)!;
         purge();
-        const out = store.signals
-          .filter((m) => m.toQueue === rec.queueId)
-          .map((m) => ({ id: m.id, data: m.data, expiresAt: m.expiresAt }));
-        store.signals = store.signals.filter((m) => m.toQueue !== rec.queueId); // deliver-once
+        const out = store.signals.filter((m) => m.toQueue === rec.queueId).map((m) => ({ id: m.id, data: m.data }));
+        store.signals = store.signals.filter((m) => m.toQueue !== rec.queueId); // eenmalig
         return json(res, 200, { signals: out });
       }
 
-      // Push subscription (for the weekly "open the app" reminder).
       if (req.method === "POST" && path === "/push/subscribe") {
-        const b = JSON.parse((await readBody(req)) || "{}");
-        const uid = auth(b.accessKey);
+        const uid = auth(req);
         if (!uid) return json(res, 401, { error: "unauthorized" });
+        const b = JSON.parse((await readBody(req, MAX_JSON)) || "{}");
         if (!b.subscription || typeof b.subscription.endpoint !== "string") {
-          return json(res, 400, { error: "subscription required" });
+          return json(res, 400, { error: "subscription vereist" });
         }
         const prev = store.push.get(uid);
         store.push.set(uid, {
@@ -229,40 +367,43 @@ export function createRelayHandler(opts: { sweepMs?: number; now?: () => number;
       }
 
       if (req.method === "POST" && path === "/push/unsubscribe") {
-        const b = JSON.parse((await readBody(req)) || "{}");
-        const uid = auth(b.accessKey);
+        const uid = auth(req);
         if (!uid) return json(res, 401, { error: "unauthorized" });
         store.push.delete(uid);
         return json(res, 200, { ok: true });
       }
 
-      // TURN credentials for NAT traversal (4G <-> WiFi). Empty = STUN only.
       if (req.method === "GET" && path === "/turn") {
-        return json(res, 200, {
-          url: process.env.TURN_URL || "",
-          user: process.env.TURN_USER || "",
-          pass: process.env.TURN_PASS || "",
-        });
+        return json(res, 200, turnCredentials());
+      }
+
+      // Publieke VAPID-sleutel voor web push (de private sleutel blijft in de omgeving).
+      if (req.method === "GET" && path === "/vapid") {
+        return json(res, 200, { publicKey: process.env.VAPID_PUBLIC || "" });
       }
 
       return json(res, 404, { error: "not found" });
     } catch (e) {
-      return json(res, 500, { error: (e as Error).message });
+      const err = e as Error & { status?: number };
+      if (!res.headersSent) json(res, err.status || 500, { error: err.status ? err.message : "serverfout" });
     }
   };
 
   const sweep = setInterval(purge, opts.sweepMs ?? 10_000);
   sweep.unref?.();
-  return {
-    handler,
-    store,
-    bucket,
-    close: () => clearInterval(sweep),
-  };
+  return { handler, store, bucket, close: () => clearInterval(sweep) };
 }
 
-export function createRelay(opts: { sweepMs?: number; now?: () => number; bucket?: number } = {}) {
+export function createRelay(opts: RelayOptions = {}) {
   const { handler, store, bucket, close } = createRelayHandler(opts);
   const server = createServer(handler);
-  return { server, store, bucket, close: () => { close(); server.close(); } };
+  return {
+    server,
+    store,
+    bucket,
+    close: () => {
+      close();
+      server.close();
+    },
+  };
 }

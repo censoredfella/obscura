@@ -1,104 +1,232 @@
-// Real audio call (WebRTC, DTLS-SRTP) between two devices.
-// Signalling rides the zero-knowledge relay (/signal). For two phones on
-// different networks add a TURN server below; same-WiFi works with STUN/host.
+// Audio-gesprek (WebRTC, DTLS-SRTP) tussen twee toestellen.
+//
+// Signalering loopt via de relay (/signal) en is ondertekend met de identiteit
+// van de beller, zodat niemand zich als een contact kan voordoen. De relay ziet
+// alleen SDP/ICE; het geluid gaat end-to-end versleuteld via DTLS-SRTP.
+// ICE-servers (STUN + TURN) komen van /turn, zodat bellen ook tussen
+// verschillende netwerken werkt.
 (function () {
-  // TURN credentials are fetched from the relay (/turn) so nothing is hardcoded.
-  // The relay reads TURN_URL / TURN_USER / TURN_PASS from its environment.
-  let TURN_URL = "", TURN_USER = "", TURN_PASS = "";
+  let pc = null;
+  let localStream = null;
+  let currentPeer = null;
+  let pending = null; // inkomend aanbod dat wacht op accepteren
+  let ringing = null;
+  let muted = false;
+  let seen = new Set();
+  let timer = null;
+  let callTimeout = null;
 
-  const me = () => (window.ObscuraApp ? window.ObscuraApp.code : null);
-  const peer = () => (window.ObscuraApp ? window.ObscuraApp.peer : null);
-  const access = () => (window.ObscuraApp ? window.ObscuraApp.access : null);
-  const setStatus = (t) => { const el = document.getElementById("callStatus"); if (el) el.textContent = t; };
-
-  let pc = null, localStream = null;
-  const seen = new Set();
-
-  async function loadTurn() {
-    if (TURN_URL) return;
-    try {
-      const r = await fetch("/turn");
-      if (!r.ok) return;
-      const j = await r.json();
-      if (j.url) { TURN_URL = j.url; TURN_USER = j.user || ""; TURN_PASS = j.pass || ""; }
-    } catch (_) {}
-  }
-
-  async function getAudio() {
-    if (localStream) return localStream;
-    localStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    return localStream;
-  }
-  async function signal(obj) {
-    if (!peer() || !access()) return;
-    try {
-      await fetch("/signal", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ accessKey: access(), toQueue: peer(), data: JSON.stringify(obj) }),
-      });
-    } catch (_) {}
-  }
-  async function ensurePC() {
-    if (pc) return;
-    await loadTurn();
-    const ice = [{ urls: "stun:stun.l.google.com:19302" }];
-    if (TURN_URL) ice.push({ urls: TURN_URL, username: TURN_USER, credential: TURN_PASS });
-    pc = new RTCPeerConnection({ iceServers: ice });
-    const stream = await getAudio();
-    stream.getTracks().forEach((t) => pc.addTrack(t, stream));
-    pc.onicecandidate = (e) => { if (e.candidate) signal({ t: "ice", candidate: e.candidate }); };
-    pc.ontrack = (e) => { const a = new Audio(); a.srcObject = e.streams[0]; a.autoplay = true; a.play().catch(() => {}); };
-    pc.onconnectionstatechange = () => {
-      if (pc.connectionState === "connected") setStatus("🔒 connected (DTLS-SRTP)");
-      else if (pc.connectionState === "failed") setStatus("connectie mislukt");
-    };
-  }
-
-  window.ObscuraCall = {
-    async start() {
-      if (!me() || !peer()) { setStatus("geen peer"); return; }
-      try {
-        await ensurePC();
-        const offer = await pc.createOffer();
-        await pc.setLocalDescription(offer);
-        await signal({ t: "offer", sdp: pc.localDescription });
-        setStatus("calling…");
-      } catch (e) { setStatus("mic: " + e.message); }
-    },
-    stop() {
-      try { if (pc) { pc.close(); pc = null; } } catch (_) {}
-      try { if (localStream) { localStream.getTracks().forEach((t) => t.stop()); localStream = null; } } catch (_) {}
-      setStatus("🔒 ended");
-    },
+  const A = () => window.ObscuraApp;
+  const setStatus = (t) => {
+    const el = document.getElementById("callStatus");
+    if (el) el.textContent = t;
   };
 
-  async function pollSignals() {
-    if (!access()) return;
+  async function iceServers() {
     try {
-      const r = await fetch("/signal?accessKey=" + encodeURIComponent(access()));
-      if (!r.ok) return;
-      const { signals } = await r.json();
-      for (const s of (signals || [])) {
+      const res = await fetch("/turn");
+      if (!res.ok) return [{ urls: "stun:stun.l.google.com:19302" }];
+      const j = await res.json();
+      return (j.urls || []).map((urls) => ({ urls, username: j.username, credential: j.credential }));
+    } catch (_) {
+      return [{ urls: "stun:stun.l.google.com:19302" }];
+    }
+  }
+
+  async function send(payload, to) {
+    const peer = to || currentPeer;
+    if (!peer || !A()?.code) return;
+    try {
+      await A().api("/signal", { to: peer, from: A().code, payload, sig: A().signSignal(payload) });
+    } catch (_) {}
+  }
+
+  async function ensurePC() {
+    if (pc) return pc;
+    pc = new RTCPeerConnection({ iceServers: await iceServers() });
+    try {
+      localStream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      });
+    } catch (e) {
+      setStatus("geen microfoon: " + e.message);
+      throw e;
+    }
+    localStream.getTracks().forEach((t) => pc.addTrack(t, localStream));
+    pc.onicecandidate = (e) => { if (e.candidate) send({ t: "ice", candidate: e.candidate }); };
+    pc.ontrack = (e) => {
+      const audio = new Audio();
+      audio.srcObject = e.streams[0];
+      audio.autoplay = true;
+      audio.play().catch(() => {});
+    };
+    pc.onconnectionstatechange = () => {
+      if (!pc) return;
+      const state = pc.connectionState;
+      if (state === "connected") {
+        setStatus("🔒 verbonden (DTLS-SRTP)");
+        clearTimeout(callTimeout);
+        stopRing();
+      } else if (state === "failed") setStatus("verbinding mislukt — probeer opnieuw");
+      else if (state === "disconnected") setStatus("verbinding weg");
+    };
+    return pc;
+  }
+
+  function ringtone() {
+    stopRing();
+    try {
+      const ctx = new (window.AudioContext || window.webkitAudioContext)();
+      const beep = () => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.frequency.value = 880;
+        gain.gain.value = 0.05;
+        osc.connect(gain).connect(ctx.destination);
+        osc.start();
+        osc.stop(ctx.currentTime + 0.25);
+      };
+      beep();
+      ringing = setInterval(beep, 1200);
+      ringing.ctx = ctx;
+      navigator.vibrate?.([300, 200, 300]);
+    } catch (_) {}
+  }
+  function stopRing() {
+    if (ringing) {
+      clearInterval(ringing);
+      try { ringing.ctx?.close(); } catch (_) {}
+      ringing = null;
+    }
+    document.getElementById("incoming")?.classList.add("hidden");
+  }
+
+  function showIncoming(from) {
+    const overlay = document.getElementById("incoming");
+    const name = document.getElementById("incomingName");
+    if (name) name.textContent = A().name(from);
+    overlay?.classList.remove("hidden");
+    ringtone();
+    if (window.ObscuraApp?.toast) A().toast("Inkomend gesprek van " + A().name(from));
+  }
+
+  async function handle(from, m) {
+    if (m.t === "offer") {
+      if (currentPeer === from && pc) {
+        await pc.setRemoteDescription(m.sdp);
+        return;
+      }
+      pending = { from, sdp: m.sdp };
+      showIncoming(from);
+      return;
+    }
+    if (m.t === "answer" && pc && currentPeer === from) {
+      await pc.setRemoteDescription(m.sdp);
+      setStatus("🔒 verbinden…");
+      return;
+    }
+    if (m.t === "ice" && pc && currentPeer === from && m.candidate) {
+      try { await pc.addIceCandidate(m.candidate); } catch (_) {}
+      return;
+    }
+    if (m.t === "bye" && from === currentPeer) {
+      end(false);
+    }
+  }
+
+  async function pollSignals() {
+    if (!A()?.access) return;
+    try {
+      const res = await A().api("/signal");
+      if (!res.ok) return;
+      const { signals } = await res.json();
+      for (const s of signals || []) {
         if (seen.has(s.id)) continue;
         seen.add(s.id);
-        let m; try { m = JSON.parse(s.data); } catch (_) { continue; }
-        try {
-          if (m.t === "offer") {
-            await ensurePC();
-            await pc.setRemoteDescription(m.sdp);
-            const ans = await pc.createAnswer();
-            await pc.setLocalDescription(ans);
-            await signal({ t: "answer", sdp: pc.localDescription });
-            setStatus("🔒 connecting…");
-          } else if (m.t === "answer" && pc) {
-            await pc.setRemoteDescription(m.sdp);
-          } else if (m.t === "ice" && pc && m.candidate) {
-            await pc.addIceCandidate(m.candidate);
-          }
-        } catch (_) {}
+        let msg;
+        try { msg = JSON.parse(s.data); } catch (_) { continue; }
+        const { from, payload, sig } = msg || {};
+        if (!from || !A().isContact(from)) continue;
+        if (!A().verifySignal(from, payload, sig)) continue; // caller-id niet te vervalsen
+        await handle(from, payload);
       }
     } catch (_) {}
   }
-  setInterval(pollSignals, 1500);
+
+  function end(sendBye = true) {
+    if (sendBye && currentPeer) send({ t: "bye" });
+    clearTimeout(callTimeout);
+    try { if (pc) pc.close(); } catch (_) {}
+    pc = null;
+    try { localStream?.getTracks().forEach((t) => t.stop()); } catch (_) {}
+    localStream = null;
+    muted = false;
+    pending = null;
+    currentPeer = null;
+    stopRing();
+    setStatus("🔒 ended");
+    A()?.show?.("chats");
+  }
+
+  window.ObscuraCall = {
+    async start(code) {
+      if (!A()?.isContact(code)) return A()?.toast?.("Onbekend contact");
+      currentPeer = code;
+      setStatus("bellen…");
+      try {
+        await ensurePC();
+        const offer = await pc.createOffer({ offerToReceiveAudio: true });
+        await pc.setLocalDescription(offer);
+        await send({ t: "offer", sdp: pc.localDescription });
+        callTimeout = setTimeout(() => {
+          if (pc && pc.connectionState !== "connected") {
+            setStatus("geen antwoord");
+            end(true);
+          }
+        }, 45000);
+      } catch (e) {
+        setStatus("bellen mislukt: " + e.message);
+      }
+    },
+    async accept() {
+      if (!pending) return;
+      const { from, sdp } = pending;
+      currentPeer = from;
+      pending = null;
+      stopRing();
+      A()?.show?.("call");
+      const name = document.getElementById("callName");
+      if (name) name.textContent = A().name(from);
+      try {
+        await ensurePC();
+        await pc.setRemoteDescription(sdp);
+        const answer = await pc.createAnswer();
+        await pc.setLocalDescription(answer);
+        await send({ t: "answer", sdp: pc.localDescription });
+        setStatus("🔒 verbinden…");
+      } catch (e) {
+        setStatus("aannemen mislukt: " + e.message);
+      }
+    },
+    decline() {
+      const from = pending?.from;
+      pending = null;
+      stopRing();
+      if (from) send({ t: "bye" }, from);
+      currentPeer = null;
+    },
+    stop() {
+      end(true);
+    },
+    toggleMute() {
+      muted = !muted;
+      localStream?.getAudioTracks().forEach((t) => (t.enabled = !muted));
+      return muted;
+    },
+  };
+
+  clearInterval(timer);
+  timer = setInterval(pollSignals, 2500);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) pollSignals(); });
+  setTimeout(pollSignals, 1200);
 })();
