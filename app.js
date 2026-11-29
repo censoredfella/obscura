@@ -1225,6 +1225,27 @@ on("pushTestBtn", async () => {
   if (!res.ok) return toast("Testmelding mislukt (" + res.status + ")");
   toast("Testmelding onderweg. Komt hij niet aan, kijk dan bij iOS → Instellingen → Meldingen → Obscura: aan, plus ‘Tijdelijke meldingen’ aan.");
 });
+// Camera en microfoon testen: laat de echte iOS-foutnaam zien in plaats van
+// "videobellen lukt niet", zodat duidelijk is of het een instelling is.
+on("camTestBtn", async () => {
+  if (!navigator.mediaDevices?.getUserMedia) {
+    return toast("Deze browser heeft geen camera/microfoon-toegang. Open Obscura vanaf het beginscherm via https.");
+  }
+  const probe = async (constraints) => {
+    try {
+      const s = await navigator.mediaDevices.getUserMedia(constraints);
+      s.getTracks().forEach((t) => t.stop());
+      return null;
+    } catch (e) {
+      return e;
+    }
+  };
+  const both = await probe({ audio: true, video: { facingMode: "user" } });
+  if (!both) return toast("Camera en microfoon werken — videobellen kan op dit toestel.");
+  const cam = await probe({ video: { facingMode: "user" } });
+  const mic = await probe({ audio: true });
+  toast("Camera: " + (cam ? cam.name : "ok") + " · microfoon: " + (mic ? mic.name : "ok"));
+});
 on("duressBtn", async () => {
   const pin = prompt("Duress-PIN (6 cijfers). Wie deze invoert, ziet een lege notitie-app en alles wordt gewist.");
   if (!pin || pin.length !== 6 || !/^\d{6}$/.test(pin)) return toast("Gebruik 6 cijfers.");

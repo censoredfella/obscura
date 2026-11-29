@@ -16,6 +16,8 @@
   let muted = false;
   let camOn = true;
   let wantVideo = false;
+  let isCaller = false;
+  let iceRestarted = false;
   let seen = new Set();
   let timer = null;
   let callTimeout = null;
@@ -118,13 +120,46 @@
       const res = await A().api("/signal", {
         to: peer,
         data,
-        call: isOffer,
+        call: isOffer && payload.restart !== true,
         push: isHello,
         ttlMs: isHello ? 7 * 24 * 3600 * 1000 : undefined,
       });
       if (res.status === 404 && isOffer) return setStatus("de ander is niet bereikbaar (app nog nooit geopend)");
+      // Een ICE-restart is geen nieuw gesprek: die mag niet opnieuw overgaan.
+
       if (!res.ok && payload?.t !== "ice" && !isHello) setStatus("signaal mislukt (" + res.status + ")");
     } catch (_) {}
+  }
+
+  const AUDIO = { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
+  const reason = (e) => (e?.name ? e.name + ": " + e.message : String(e?.message || e || "onbekende fout"));
+
+  // iOS wijst een combinatie van constraints soms af terwijl camera en microfoon
+  // best mogen. Daarom een paar pogingen, van specifiek naar ruim; de laatste
+  // fout is de fout die we melden.
+  async function acquireMedia(video) {
+    if (!navigator.mediaDevices?.getUserMedia) {
+      throw new Error("geen camera/microfoon-toegang in deze browser — open Obscura vanaf het beginscherm via https");
+    }
+    if (!video) return navigator.mediaDevices.getUserMedia({ audio: AUDIO });
+    let last = null;
+    for (const c of [
+      { audio: AUDIO, video: { facingMode: "user" } },
+      { audio: AUDIO, video: true },
+      { audio: true, video: true },
+    ]) {
+      try { return await navigator.mediaDevices.getUserMedia(c); }
+      catch (e) { last = e; }
+    }
+    throw last;
+  }
+
+  function cameraHint(e) {
+    if (e?.name === "NotAllowedError" || e?.name === "SecurityError")
+      return "Camera niet toegestaan — zet hem aan bij iOS → Instellingen → Obscura";
+    if (e?.name === "NotFoundError" || e?.name === "OverconstrainedError") return "Geen camera gevonden";
+    if (e?.name === "NotReadableError") return "Camera is bezet door een andere app";
+    return "Camera lukte niet (" + reason(e) + ")";
   }
 
   async function ensurePC(video) {
@@ -133,26 +168,21 @@
     // Eerst microfoon en camera: iOS/Safari geeft die toestemming alleen direct
     // na de tik, en een netwerk-await daarvoor kan die gelegenheid laten verlopen.
     try {
-      localStream = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-        ...(wantVideo ? { video: { facingMode: "user", width: { ideal: 1280 }, height: { ideal: 720 } } } : {}),
-      });
+      localStream = await acquireMedia(wantVideo);
     } catch (e) {
       if (wantVideo) {
         // Wel videobellen, maar geen camera: dan alleen geluid — en dat zeggen.
         try {
-          localStream = await navigator.mediaDevices.getUserMedia({
-            audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-          });
+          localStream = await navigator.mediaDevices.getUserMedia({ audio: AUDIO });
           wantVideo = false;
           prepareCallUI(false);
-          A()?.toast?.("Geen camera — dit wordt een gesprek met alleen geluid");
+          A()?.toast?.(cameraHint(e) + " — door als gesprek met alleen geluid");
         } catch (e2) {
-          setStatus("geen microfoon: " + e2.message);
+          setStatus("geen microfoon: " + reason(e2));
           throw e2;
         }
       } else {
-        setStatus("geen microfoon: " + e.message);
+        setStatus("geen microfoon: " + reason(e));
         throw e;
       }
     }
@@ -191,10 +221,31 @@
         stopRing();
         startSecs();
         rv()?.play?.().catch(() => {});
-      } else if (state === "failed") setStatus("verbinding mislukt — probeer opnieuw");
-      else if (state === "disconnected") setStatus("verbinding weg");
+      } else if (state === "failed") {
+        // Eén automatische ICE-restart: vaak lukt de tweede poging wel.
+        if (isCaller && !iceRestarted) {
+          iceRestarted = true;
+          setStatus("verbinding mislukt — opnieuw proberen…");
+          void restartIce();
+        } else setStatus("verbinding mislukt — probeer opnieuw");
+      } else if (state === "disconnected") setStatus("verbinding weg");
     };
     return pc;
+  }
+
+  async function restartIce() {
+    if (!pc || !isCaller) return;
+    try {
+      const offer = await pc.createOffer({ iceRestart: true, offerToReceiveAudio: true, offerToReceiveVideo: wantVideo });
+      await pc.setLocalDescription(offer);
+      await send({ t: "offer", sdp: pc.localDescription, video: wantVideo, restart: true });
+    } catch (_) {}
+  }
+
+  // De ander laten weten dat er geen beeld komt, zodat die geen zwart scherm
+  // toont maar gewoon de avatar met "alleen geluid".
+  function videoOff() {
+    if (!wantVideo) void send({ t: "video-off" });
   }
 
   function ringtone() {
@@ -253,12 +304,26 @@
   async function handle(from, m) {
     if (m.t === "offer") {
       if (currentPeer === from && pc) {
+        // Heronderhandeling (ICE-restart): antwoorden, niet opnieuw rinkelen.
         await pc.setRemoteDescription(m.sdp);
         await flushIce();
+        const answer = await pc.createAnswer();
+        await pc.setLocalDescription(answer);
+        await send({ t: "answer", sdp: pc.localDescription });
         return;
       }
       pending = { from, sdp: m.sdp, video: m.video === true };
       showIncoming(from, pending.video);
+      return;
+    }
+    if (m.t === "video-off") {
+      // Nog niet opgenomen: meteen als audiogesprek klaarzetten.
+      if (pending && pending.from === from) pending.video = false;
+      if (from === currentPeer) {
+        wantVideo = false;
+        prepareCallUI(false);
+        setStatus("alleen geluid — de camera van de ander is niet beschikbaar");
+      }
       return;
     }
     if (m.t === "answer" && pc && currentPeer === from) {
@@ -327,6 +392,9 @@
     localStream = null;
     muted = false;
     camOn = true;
+    wantVideo = false;
+    isCaller = false;
+    iceRestarted = false;
     pending = null;
     currentPeer = null;
     iceQueue.length = 0;
@@ -348,6 +416,8 @@
     async start(code, video) {
       if (!A()?.isContact(code)) return A()?.toast?.("Onbekend contact");
       currentPeer = code;
+      isCaller = true;
+      iceRestarted = false;
       wantVideo = !!video;
       setStatus("bellen…");
       try {
@@ -355,6 +425,7 @@
         const offer = await pc.createOffer({ offerToReceiveAudio: true, offerToReceiveVideo: wantVideo });
         await pc.setLocalDescription(offer);
         await send({ t: "offer", sdp: pc.localDescription, video: wantVideo });
+        if (video && !wantVideo) await send({ t: "video-off" });
         callTimeout = setTimeout(() => {
           if (pc && pc.connectionState !== "connected") {
             setStatus("geen antwoord");
@@ -362,13 +433,17 @@
           }
         }, 60000);
       } catch (e) {
-        setStatus("bellen mislukt: " + e.message);
+        const msg = (video ? "videobellen" : "bellen") + " mislukt: " + reason(e);
+        setStatus(msg);
+        A()?.toast?.(msg);
       }
     },
     async accept() {
       if (!pending) return;
       const { from, sdp, video } = pending;
       currentPeer = from;
+      isCaller = false;
+      iceRestarted = false;
       pending = null;
       stopRing();
       prepareCallUI(!!video);
@@ -382,9 +457,11 @@
         const answer = await pc.createAnswer();
         await pc.setLocalDescription(answer);
         await send({ t: "answer", sdp: pc.localDescription });
+        if (video && !wantVideo) await send({ t: "video-off" });
         setStatus("🔒 verbinden…");
       } catch (e) {
-        setStatus("aannemen mislukt: " + e.message);
+        setStatus("aannemen mislukt: " + reason(e));
+        A()?.toast?.("Aannemen mislukt: " + reason(e));
       }
     },
     decline() {
