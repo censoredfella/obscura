@@ -197,6 +197,27 @@ test("een contactverzoek blijft liggen, een belsignaal niet", async (t) => {
   assert.equal(JSON.parse(got.signals[0].data).from, "alice1");
 });
 
+test("push testen kan alleen met een abonnement", async (t) => {
+  let tested = 0;
+  const r = await start({ onPushTest: () => { tested++; } });
+  t.after(() => r.close());
+  await register(r.base, "alice1", KEY_A);
+
+  const zonder = await fetch(`${r.base}/push/test`, { method: "POST", headers: head(KEY_A), body: "{}" });
+  assert.equal(zonder.status, 404);
+  assert.equal(tested, 0);
+
+  const sub = { endpoint: "https://push.example/abc", keys: { p256dh: "k", auth: "a" } };
+  await fetch(`${r.base}/push/subscribe`, {
+    method: "POST",
+    headers: head(KEY_A),
+    body: JSON.stringify({ subscription: sub }),
+  });
+  const met = await fetch(`${r.base}/push/test`, { method: "POST", headers: head(KEY_A), body: "{}" });
+  assert.equal(met.status, 200);
+  assert.equal(tested, 1);
+});
+
 test("onbekende ontvanger wordt niet geaccepteerd", async (t) => {
   const r = await start();
   t.after(() => r.close());

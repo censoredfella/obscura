@@ -24,6 +24,18 @@ self.addEventListener("push", (e) => {
     return;
   }
 
+  if (data.type === "test") {
+    e.waitUntil(self.registration.showNotification("Testmelding", {
+      body: "Push werkt op dit toestel: gesprekken en verzoeken komen ook aan als Obscura dicht is.",
+      icon: "icon-192.png",
+      badge: "icon-192.png",
+      tag: "obscura-test",
+      renotify: true,
+      data: { type: "test" },
+    }));
+    return;
+  }
+
   if (data.type === "request") {
     e.waitUntil(self.registration.showNotification("Nieuwe contactaanvraag", {
       body: "Iemand heeft je toegevoegd. Open Obscura om te accepteren.",

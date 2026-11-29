@@ -74,7 +74,7 @@
   textarea{width:100%;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px;color:var(--txt);font-size:15px;font-family:inherit}
   input.pass{width:100%;max-width:340px;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;color:var(--txt);font-size:17px;text-align:center}
   .finger{font-family:ui-monospace,Menlo,monospace;font-size:15px;line-height:1.9;letter-spacing:1px;color:var(--acc);background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;text-align:center;word-spacing:6px}
-  #incoming{position:absolute;inset:0;background:rgba(0,0,0,.92);z-index:50;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:18px}
+  #incoming .cbtn{width:84px;height:84px;border-radius:50%;font-size:30px}
 </style>
 </head>
 <body>
@@ -185,7 +185,8 @@
       <div class="item"><div class="lab">Vergrendelen bij weggaan<small>Bij elke keer dat je de app verlaat</small></div><div class="sw" id="autoLockSw"><i></i></div></div>
       <div class="item"><div class="lab">Duress-PIN<small id="duressState">Niet ingesteld · tweede PIN wist alles en toont een decoy</small></div><button id="duressBtn">Instellen</button></div>
       <div class="item"><div class="lab">Panic-code<small id="panicState">Niet ingesteld · wist direct, zonder decoy</small></div><button id="panicBtn">Instellen</button></div>
-      <div class="item"><div class="lab">Meldingen zonder inhoud<small>Aan = inkomende gesprekken rinkelen ook als de app dicht is (iPhone: alleen als Obscura op het beginscherm staat)</small></div><div class="sw" id="notifSw"><i></i></div></div>
+      <div class="item"><div class="lab">Meldingen zonder inhoud<small id="notifState">Uit · geen melding als de app dicht is</small></div><div class="sw" id="notifSw"><i></i></div></div>
+      <div class="item"><div class="lab">Push testen<small>Stuurt één melding naar dit toestel</small></div><button id="pushTestBtn">Test</button></div>
       <div class="item"><div class="lab">Mijn vingerafdruk<small id="myFingerprint">—</small></div></div>
       <div style="padding:16px"><button id="wipeNowBtn" style="width:100%;border-color:var(--danger);color:#E0A0A0">Wis alle data nu</button></div>
       <div class="note">Berichten staan nooit op de server: ze wachten daar alleen tot ze bezorgd zijn en verdwijnen daarna. Contacten en sleutels staan versleuteld op dit toestel (Argon2id + AES-256-GCM).</div>
@@ -213,15 +214,18 @@
   </section>
 
   <!-- 9. inkomend gesprek -->
-  <div id="incoming" class="hidden">
-    <div class="av" style="width:110px;height:110px;font-size:44px">?</div>
-    <div style="font-size:20px;font-weight:700" id="incomingName">Contact</div>
-    <div class="note">Inkomend gesprek · 🔒 DTLS-SRTP</div>
-    <div style="display:flex;gap:20px;margin-top:10px">
-      <button class="cbtn end" id="declineBtn" style="width:72px;height:72px;border-radius:50%;font-size:26px">✕</button>
-      <button class="cbtn acc" id="acceptBtn" style="width:72px;height:72px;border-radius:50%;font-size:26px">📞</button>
+  <section id="incoming" class="hidden">
+    <div class="center">
+      <div class="av" style="width:110px;height:110px;font-size:44px">?</div>
+      <div style="font-size:20px;font-weight:700" id="incomingName">Contact</div>
+      <div class="note">Inkomend gesprek · 🔒 DTLS-SRTP</div>
+      <div class="note warn hidden" id="incomingEnded">Oproep beëindigd</div>
+      <div style="display:flex;gap:20px;margin-top:10px">
+        <button class="cbtn end" id="declineBtn">✕</button>
+        <button class="cbtn acc" id="acceptBtn">📞</button>
+      </div>
     </div>
-  </div>
+  </section>
 
   <!-- 10. decoy bij duress -->
   <section id="decoy" class="hidden">

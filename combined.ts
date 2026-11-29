@@ -54,6 +54,7 @@ const CSP = [
 
 const relay = createRelayHandler({
   onCallSignal: (userId, kind) => { void ringPush(userId, kind); },
+  onPushTest: (userId) => { void sendTestPush(userId); },
 });
 const RELAY_PATHS = [
   "/register",
@@ -64,6 +65,7 @@ const RELAY_PATHS = [
   "/signal",
   "/push/subscribe",
   "/push/unsubscribe",
+  "/push/test",
   "/turn",
   "/vapid",
   "/health",
@@ -114,6 +116,19 @@ async function ringPush(userId: string, kind: "call" | "request") {
   } catch (e) {
     const status = (e as { statusCode?: number }).statusCode;
     if (status === 404 || status === 410) relay.store.push.delete(userId); // abonnement weg
+  }
+}
+
+// Testmelding: laat meteen zien of push op dit toestel aankomt.
+async function sendTestPush(userId: string) {
+  if (!pushConfigured) return;
+  const rec = relay.store.push.get(userId);
+  if (!rec) return;
+  try {
+    await webpush.sendNotification(rec.subscription, JSON.stringify({ type: "test" }), { TTL: 60, urgency: "high" });
+  } catch (e) {
+    const status = (e as { statusCode?: number }).statusCode;
+    if (status === 404 || status === 410) relay.store.push.delete(userId);
   }
 }
 

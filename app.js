@@ -528,7 +528,7 @@ async function incomingHello(code, payload, sig) {
 
 // ---------- UI ----------
 function show(name) {
-  for (const s of ["setup", "lock", "chats", "conv", "safety", "contacts", "addcontact", "settings", "call", "decoy"]) {
+  for (const s of ["setup", "lock", "chats", "conv", "safety", "contacts", "addcontact", "settings", "call", "incoming", "decoy"]) {
     const el = $(s);
     if (el) el.classList.add("hidden");
   }
@@ -706,6 +706,16 @@ function renderSettings() {
   document.querySelectorAll("#ttlSeg button").forEach((b) => b.classList.toggle("on", +b.dataset.h === vault.ttlH));
   $("autoLockSw")?.classList.toggle("on", !!vault.autoLock);
   $("notifSw")?.classList.toggle("on", !!vault.notif);
+  const ns = $("notifState");
+  if (ns) {
+    const standalone =
+      window.navigator.standalone === true || Boolean(window.matchMedia?.("(display-mode: standalone)")?.matches);
+    ns.textContent = vault.notif
+      ? standalone
+        ? "Aan · gesprekken en verzoeken komen ook als de app dicht is"
+        : "Aan · op iPhone alleen als Obscura op het beginscherm staat"
+      : "Uit · geen melding als de app dicht is";
+  }
   const ds = $("duressState");
   if (ds)
     ds.textContent = localStorage.getItem("obscura.duress")
@@ -1101,6 +1111,13 @@ on("notifSw", async () => {
   renderSettings();
   toast("Meldingen uit");
 });
+on("pushTestBtn", async () => {
+  if (!vault?.notif) return toast("Zet eerst ‘Meldingen zonder inhoud’ aan.");
+  await subscribePush(); // opnieuw aanmelden: de relay kan herstart zijn
+  const res = await api("/push/test", {});
+  if (res.status === 404) return toast("De relay kent dit toestel niet. Zet meldingen uit en weer aan.");
+  toast(res.ok ? "Testmelding verstuurd — komt er niets, dan blokkeert iOS de melding." : "Testmelding mislukt (" + res.status + ")");
+});
 on("duressBtn", async () => {
   const pin = prompt("Duress-PIN (6 cijfers). Wie deze invoert, ziet een lege notitie-app en alles wordt gewist.");
   if (!pin || pin.length !== 6 || !/^\d{6}$/.test(pin)) return toast("Gebruik 6 cijfers.");
@@ -1231,6 +1248,12 @@ if ("serviceWorker" in navigator) {
     if (e.data?.type === "call") window.ObscuraCall?.poll?.();
   });
 }
+
+// Elke keer dat de app weer in beeld komt het pushabonnement opnieuw aanmelden:
+// de relay bewaart het alleen in het geheugen en kan herstart zijn.
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible" && unlocked && vault?.notif) subscribePush();
+});
 
 // app.js is de enige plek met de identiteit; call.js leunt hierop.
 window.ObscuraApp = {

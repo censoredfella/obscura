@@ -149,16 +149,28 @@
       try { ringing.ctx?.close(); } catch (_) {}
       ringing = null;
     }
-    document.getElementById("incoming")?.classList.add("hidden");
   }
 
   function showIncoming(from) {
-    const overlay = document.getElementById("incoming");
     const name = document.getElementById("incomingName");
     if (name) name.textContent = A().name(from);
-    overlay?.classList.remove("hidden");
+    document.getElementById("incomingEnded")?.classList.add("hidden");
+    document.getElementById("acceptBtn")?.classList.remove("hidden");
+    // Als eigen scherm, niet als overlay: de opneemknop is dan altijd in beeld.
+    A()?.show?.("incoming");
     ringtone();
     if (window.ObscuraApp?.toast) A().toast("Inkomend gesprek van " + A().name(from));
+  }
+
+  function showEnded(reason) {
+    const ended = document.getElementById("incomingEnded");
+    if (ended) {
+      ended.textContent = reason;
+      ended.classList.remove("hidden");
+    }
+    document.getElementById("acceptBtn")?.classList.add("hidden");
+    stopRing();
+    A()?.show?.("incoming");
   }
 
   async function handle(from, m) {
@@ -186,8 +198,16 @@
       }
       return;
     }
-    if (m.t === "bye" && from === currentPeer) {
-      end(false);
+    if (m.t === "bye") {
+      // De beller hangt op terwijl het hier nog rinkelt: laat dat zien in
+      // plaats van het scherm stil te laten verdwijnen.
+      if (pending && pending.from === from) {
+        pending = null;
+        showEnded("Oproep beëindigd — de beller hing op.");
+        return;
+      }
+      if (from === currentPeer) end(false);
+      return;
     }
   }
 
@@ -284,6 +304,7 @@
       stopRing();
       if (from) send({ t: "bye" }, from);
       currentPeer = null;
+      A()?.show?.("chats");
     },
     stop() {
       end(true);

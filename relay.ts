@@ -68,6 +68,8 @@ export interface RelayOptions {
    * geen push: combined.ts laat de telefoon overgaan of meldt het verzoek.
    */
   onCallSignal?: (userId: string, kind: "call" | "request") => void;
+  /** Stuurt een testmelding naar een gebruiker (knop in de instellingen). */
+  onPushTest?: (userId: string) => void;
 }
 
 function hashToken(token: string): string {
@@ -384,6 +386,14 @@ export function createRelayHandler(opts: RelayOptions = {}) {
           lastSeen: now(),
           lastNotified: prev?.lastNotified ?? 0,
         });
+        return json(res, 200, { ok: true });
+      }
+
+      if (req.method === "POST" && path === "/push/test") {
+        const uid = auth(req);
+        if (!uid) return json(res, 401, { error: "unauthorized" });
+        if (!store.push.has(uid)) return json(res, 404, { error: "geen push-abonnement" });
+        try { opts.onPushTest?.(uid); } catch (_) {}
         return json(res, 200, { ok: true });
       }
 
