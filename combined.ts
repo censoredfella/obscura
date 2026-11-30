@@ -87,11 +87,16 @@ const server = createServer(async (req, res) => {
   const isHtml = key.endsWith(".html");
   res.writeHead(200, {
     "content-type": MIME[extname(key)] ?? "application/octet-stream",
-    "content-security-policy": CSP,
     "x-content-type-options": "nosniff",
+    "x-frame-options": "DENY",
     "referrer-policy": "no-referrer",
-    "permissions-policy": "camera=(self), microphone=(self), geolocation=()",
+    // Alleen camera en microfoon, en alleen voor deze origin. De rest dicht.
+    "permissions-policy":
+      "camera=(self), microphone=(self), geolocation=(), payment=(), usb=(), serial=(), hid=(), interest-cohort=()",
     "cross-origin-opener-policy": "same-origin",
+    "cross-origin-resource-policy": "same-origin",
+    // Nooit over http: een downgrade naar plaintext is dan 2 jaar dicht.
+    "strict-transport-security": "max-age=63072000; includeSubDomains",
     // Geen lange caching: een oude app.js of bundel mag nooit blijven hangen.
     "cache-control": isHtml ? "no-store" : "no-cache",
     "content-length": String(buf.length),

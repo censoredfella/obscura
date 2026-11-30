@@ -80,6 +80,26 @@ async function pbkdf2Bits(pin, saltB64, bits) {
   const out = await crypto.subtle.deriveBits({ name: "PBKDF2", salt: unb64(saltB64), iterations: ITER, hash: "SHA-256" }, base, bits);
   return new Uint8Array(out);
 }
+// Duress-PIN en panic-code moeten vóór het ontgrendelen werken en staan dus
+// buiten de kluis. Hun verificatiehash is daarom met Argon2id gemaakt, niet met
+// PBKDF2: een code van 6 cijfers is anders in seconden offline te kraken.
+async function verifierHash(secret, saltB64) {
+  return b64(C.argon2idKey(secret, unb64(saltB64), ARGON_OPS, ARGON_MEM));
+}
+function sameBytes(aB64, bB64) {
+  const a = unb64(aB64);
+  const b = unb64(bB64);
+  if (a.length !== b.length) return false;
+  let d = 0;
+  for (let i = 0; i < a.length; i++) d |= a[i] ^ b[i];
+  return d === 0;
+}
+async function verifierMatches(secret, rec) {
+  if (!rec?.salt || !rec?.hash) return false;
+  if (rec.kdf === "argon2id") return sameBytes(await verifierHash(secret, rec.salt), rec.hash);
+  // Oude vorm (PBKDF2) blijft werken; opnieuw instellen zet de Argon2id-vorm.
+  return sameBytes(b64(await pbkdf2Bits(secret, rec.salt, 256)), rec.hash);
+}
 async function aesKey(pin, saltB64) {
   const base = await crypto.subtle.importKey("raw", enc.encode(pin), "PBKDF2", false, ["deriveKey"]);
   return crypto.subtle.deriveKey(
@@ -438,7 +458,9 @@ async function sendRaw(code, text) {
   await api("/send", { to: code, header: payload, blob, ttlMs: ttlMs() });
 }
 
-// Eén bericht kan bij elk contact horen (sealed sender): probeer op kopieën.
+// De relay kent de afzender (die logt in met zijn access key), maar niet de
+// inhoud. Binnen de app proberen we het bericht op kopieën van alle sessies,
+// zodat de afzender niet uit het bericht zelf hoeft te komen.
 function routeDecrypt(header, ct) {
   for (const code of Object.keys(sessions)) {
     const clone = C.cloneSession(sessions[code]);
@@ -542,7 +564,9 @@ function startPoll() {
 function notifyGeneric(code) {
   if (!vault?.notif) return;
   if (document.hidden && "Notification" in window && Notification.permission === "granted") {
-    try { new Notification("Obscura", { body: "Nieuwe inhoud van " + nameOf(code) }); } catch (_) {}
+    // Geen naam, geen afzender, geen aantal: ook de lokale melding (app open,
+    // scherm vergrendeld) verraadt niet wie er schrijft.
+    try { new Notification("Obscura", { body: "Nieuwe inhoud" }); } catch (_) {}
   }
 }
 
@@ -553,6 +577,16 @@ function notifyGeneric(code) {
 // De oude vorm (sleutel als los ratchet-bericht van 1024 bytes) paste daar nooit
 // in — dat was de foutmelding bij het opnemen van een memo.
 const MAX_UPLOAD = 8 * 1024 * 1024;
+// Vaste grootteklassen voor bijlagen. Zonder dit lekt de bestandsgrootte naar de
+// relay (en naar iedereen die het verkeer ziet); met deze ladder ziet die alleen
+// de klasse. De echte lengte staat versleuteld in de envelop (`plen`).
+const PAD_STEPS = [64, 128, 256, 512, 1024, 2048, 4096, 8192].map((k) => k * 1024);
+function padBytes(bytes) {
+  const step = PAD_STEPS.find((n) => bytes.length <= n) || PAD_STEPS[PAD_STEPS.length - 1];
+  const out = new Uint8Array(step);
+  out.set(bytes);
+  return out;
+}
 
 async function decryptMedia(code, env) {
   try {
@@ -569,7 +603,9 @@ async function decryptMedia(code, env) {
     if (!rawKey) return null;
     const key = await crypto.subtle.importKey("raw", rawKey, { name: "AES-GCM" }, false, ["decrypt"]);
     const pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv: new Uint8Array(env.iv) }, key, unb64(data));
-    return URL.createObjectURL(new Blob([pt], { type: env.mime || "application/octet-stream" }));
+    // Nieuwe vorm: de echte lengte stond in de envelop, de rest is opvulling.
+    const body = env.plen > 0 ? new Uint8Array(pt).slice(0, env.plen) : pt;
+    return URL.createObjectURL(new Blob([body], { type: env.mime || "application/octet-stream" }));
   } catch (_) {
     return null;
   }
@@ -583,7 +619,7 @@ async function sendAttachment(code, bytes, mime, kind, name) {
   if (bytes.length > MAX_UPLOAD) { toast("Te groot (max 8 MB)"); return null; }
   const key = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, true, ["encrypt", "decrypt"]);
   const iv = crypto.getRandomValues(new Uint8Array(12));
-  const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, bytes);
+  const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, padBytes(bytes));
   const rawKey = new Uint8Array(await crypto.subtle.exportKey("raw", key));
   const res = await api("/blob", { to: code, data: b64(new Uint8Array(ct)), ttlMs: ttlMs() });
   if (!res.ok) throw new Error("upload mislukt (" + res.status + ")");
@@ -596,6 +632,7 @@ async function sendAttachment(code, bytes, mime, kind, name) {
     mime,
     name: (name || "").slice(0, 60),
     key: b64(rawKey),
+    plen: bytes.length,
   }));
   return URL.createObjectURL(new Blob([bytes], { type: mime }));
 }
@@ -1093,7 +1130,7 @@ async function tryUnlock(secret) {
     const raw = localStorage.getItem("obscura.panic");
     if (raw) {
       const p = JSON.parse(raw);
-      if (b64(await pbkdf2Bits(secret, p.salt, 256)) === p.hash) {
+      if (await verifierMatches(secret, p)) {
         await wipeLocal();
         toast("Alles gewist.");
         location.reload();
@@ -1106,7 +1143,7 @@ async function tryUnlock(secret) {
     const raw = localStorage.getItem("obscura.duress");
     if (raw) {
       const d = JSON.parse(raw);
-      if (b64(await pbkdf2Bits(secret, d.salt, 256)) === d.hash) {
+      if (await verifierMatches(secret, d)) {
         await wipeLocal();
         show("decoy");
         return;
@@ -1374,7 +1411,7 @@ on("panicBtn", async () => {
   const pin = prompt("Panic-code (6 cijfers). Wie deze invoert, wist alles direct — zonder decoy.");
   if (!pin || !/^\d{6}$/.test(pin)) return toast("Gebruik 6 cijfers.");
   const salt = randB64(16);
-  localStorage.setItem("obscura.panic", JSON.stringify({ salt, hash: b64(await pbkdf2Bits(pin, salt, 256)) }));
+  localStorage.setItem("obscura.panic", JSON.stringify({ kdf: "argon2id", salt, hash: await verifierHash(pin, salt) }));
   renderSettings();
   toast("Panic-code ingesteld");
 });
@@ -1517,7 +1554,7 @@ on("duressBtn", async () => {
   const pin = prompt("Duress-PIN (6 cijfers). Wie deze invoert, ziet een lege notitie-app en alles wordt gewist.");
   if (!pin || pin.length !== 6 || !/^\d{6}$/.test(pin)) return toast("Gebruik 6 cijfers.");
   const salt = randB64(16);
-  localStorage.setItem("obscura.duress", JSON.stringify({ salt, hash: b64(await pbkdf2Bits(pin, salt, 256)) }));
+  localStorage.setItem("obscura.duress", JSON.stringify({ kdf: "argon2id", salt, hash: await verifierHash(pin, salt) }));
   renderSettings();
   toast("Duress-PIN ingesteld");
 });

@@ -17,8 +17,8 @@ Legenda: **opgelost** · **deels** · **open**
 | A3 | X3DH-`associatedData` werd weggegooid (H) | **opgelost** | `aad()` = associatedData ‖ header, als AEAD-data; test "associated data bindt de sessie" |
 | A4 | De blob bevatte een lengteprefix → lengte was zichtbaar (H) | **opgelost** | plaintext wordt binair opgevuld vóór encryptie; ciphertext is altijd 1024 bytes; test "berichtlengte is verborgen" |
 | A5 | "HKDF-SHA256" was in werkelijkheid `crypto_auth` (M) | **opgelost** | `crypto_auth_hmacsha256` (libsodium-sumo) |
-| A6 | One-time prekey wordt nooit verbruikt/geroteerd (M) | **open** | bundel wordt één keer gemaakt |
-| A7 | `skipped`-sleutelmap onbegrensd (L) | **open** | per keten max. 1000, globaal onbegrensd |
+| A6 | One-time prekey wordt nooit verbruikt/geroteerd (M) | **deels** | de code/QR is het enige kanaal waarlangs een sleutel gedeeld wordt; roteren zonder die uitwisseling te breken vraagt een bundel-ophaalroute. Zie §3.3 voor waarom de winst hier klein is zolang de identiteitssleutel in dezelfde kluis staat |
+| A7 | `skipped`-sleutelmap onbegrensd (L) | **opgelost** | `MAX_SKIPPED_TOTAL = 2000`, oudste sleutels vallen weg; test "de skipped-key-map blijft begrensd" |
 | B1 | PIN was decoratie: elke 4–6 cijfers opende de app (**K**) | **opgelost** | geheim → **Argon2id** (64 MB) → AES-256-GCM-kluis; wachtwoordzin mogelijk; 10 foute pogingen ⇒ wissen |
 | B2 | Wissen liet identiteit en accessKey staan (H) | **opgelost** | `wipeLocal()` wist kluis, caches, service worker, pushabonnement |
 | B3 | Maar één contact mogelijk (H) | **opgelost** | contactenlijst met per contact een eigen sessie en chat |
@@ -110,22 +110,54 @@ Naar aanleiding van het doel "sterker dan de standaard-apps op GrapheneOS"
 1. **OS-niveau bescherming kan een PWA niet leveren.** Geen USB-debugging blokkeren,
    geen "alleen veilig opladen" afdwingen, geen garantie dat het browserprofiel niet
    uit te lezen is door wie het toestel bezit. Wat wél kan en gedaan is: zonder PIN
-   is de kluis onleesbaar (AES-256-GCM + PBKDF2), en wissen wist echt alles.
+   of gezicht is de kluis onleesbaar (AES-256-GCM met een DEK, verpakt met
+   Argon2id), en wissen wist echt alles.
    Voor GrapheneOS-achtige garanties is een native app met Keystore/Secure Enclave
    nodig; dat is een ander traject.
 2. **Een 6-cijferige PIN is offline brute-forcebaar** als iemand de kluis kopieert
    (10^6 × PBKDF2). Wil je dat dichterzetten: langere PIN of een wachtwoordzin, of
    een native keychain met hardware-binding.
-3. **One-time prekey-rotatie** (A6) en de onbegrensde skipped-key-map (A7).
+3. **One-time prekey-rotatie** (A6). Technisch eerlijk: een aanvaller die de
+   kluis heeft, heeft ook de identiteitssleutel — en daarmee kan hij zich toch al
+   voordoen als jou en nieuwe sessies opzetten. Prekey-rotatie helpt vooral tegen
+   het lekken van één losse prekey, niet tegen kluisdiefstal. Roteren kan pas
+   zonder de QR-uitwisseling te breken als de client de bundel bij de relay
+   ophaalt (`/pubkey`) en de handtekening daarvan tegen de uit de QR bekende
+   `sigPub` controleert; dat is een protocolwijziging met migratiepad, geen
+   instelling.
 4. **TURN**: zonder eigen `TURN_SECRET` loopt bellen via een publieke relay. Media
    blijft end-to-end versleuteld, maar de relay ziet wel je IP's. Zet voor productie
    je eigen coturn (`turnserver.conf`).
-5. **Bijlagen** (foto's/bestanden) zijn er niet; spraakberichten wel.
+5. **Bijlagen** zijn er (foto's, bestanden, spraakberichten) en gaan versleuteld
+   via `/blob`; de grootte is op vaste klassen opgevuld, dus de relay ziet alleen
+   de klasse (64 kB t/m 8 MB), niet het echte formaat.
 6. **iOS** is niet op een echt toestel getest (push/achtergrondgedrag verschilt).
+
+## 3b. Ronde 3 — dichter bij het plafond van een PWA
+
+Wat in deze ronde is dichtgezet, zonder de werkende app te breken:
+
+- **Meldingen verraden niets meer.** De lokale melding zei "Nieuwe inhoud van
+  <naam>"; nu alleen "Nieuwe inhoud". De push was al inhoudsloos.
+- **Bijlagen op vaste grootte.** Foto's, bestanden en memo's worden vóór
+  encryptie opgevuld naar 64 kB, 128 kB, … 8 MB; de echte lengte staat
+  versleuteld in de envelop (`plen`). Oude bijlagen blijven leesbaar. Hiermee
+  ziet de relay niet meer of je een foto van 40 kB of 3 MB stuurde.
+- **Duress-PIN en panic-code met Argon2id.** Die verificatiehash moet vóór het
+  ontgrendelen leesbaar zijn en stond in PBKDF2 (snel te kraken: 10^6 × ~0 ms).
+  Nu 64 MB Argon2id per raadpoging; bestaande PBKDF2-records blijven werken en
+  worden bij opnieuw instellen vervangen. Vergelijking is byte-voor-byte.
+- **Skipped-key-map begrensd** (A7): max. 2000 sleutels, oudste vallen weg.
+- **Response-headers**: HSTS (2 jaar, includeSubDomains), `X-Frame-Options: DENY`,
+  `Cross-Origin-Resource-Policy: same-origin`, en een `Permissions-Policy` die
+  alles behalve camera en microfoon dichtzet.
+- **Documentatie gecorrigeerd**: de claim "de relay ziet nooit de afzender" was
+  onjuist — de relay kent de access key en de `to`-code. Er staat nu wat hij wél
+  ziet (wie-met-wie, tijden, aantallen) en wat niet (inhoud).
 
 ## 4. Wat is getest
 
-- `npm test`: 16 tests groen — handshake, ratchet over 10 berichten, vaste
+- `npm test`: 23 tests groen — handshake, ratchet over 10 berichten, vaste
   blobgrootte, te lang bericht, gemanipuleerde bundel, verkeerde signeersleutel,
   AAD-binding, AEAD-tamper, registratie/cursor, hijack-409, querystring-401,
   TTL-verval, blobsizedwang, rate limit, `/turn`, onbekende ontvanger.

@@ -3602,6 +3602,7 @@ var ObscuraCore = (() => {
     return { sharedSecret, associatedData };
   }
   var MAX_SKIP = 1e3;
+  var MAX_SKIPPED_TOTAL = 2e3;
   var enc = new TextEncoder();
   function kdfCk(ck) {
     return { nextCk: hmac(ck, Uint8Array.of(1)), mk: hmac(ck, Uint8Array.of(2)) };
@@ -3631,6 +3632,11 @@ var ObscuraCore = (() => {
       const { nextCk, mk } = kdfCk(state.ckr);
       state.ckr = nextCk;
       state.skipped.set(`${hex(state.dhr)}:${state.nr}`, mk);
+      while (state.skipped.size > MAX_SKIPPED_TOTAL) {
+        const oldest = state.skipped.keys().next().value;
+        if (oldest === void 0) break;
+        state.skipped.delete(oldest);
+      }
       state.nr++;
     }
   }

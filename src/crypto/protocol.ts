@@ -184,6 +184,10 @@ function x3dhResponder(bundle: PrekeyBundle, initiatorIdentity: Uint8Array, init
 }
 
 const MAX_SKIP = 1000;
+// Bovengrens op de hele map met overgeslagen berichtsleutels. Zonder dit kan
+// iemand die veel berichten laat aankomen maar er geen één opent, het geheugen
+// (en de opgeslagen sessie) laten groeien zonder limiet.
+const MAX_SKIPPED_TOTAL = 2000;
 const enc = new TextEncoder();
 
 function kdfCk(ck: Uint8Array) {
@@ -217,6 +221,12 @@ function skipMessageKeys(state: any, until: number) {
     const { nextCk, mk } = kdfCk(state.ckr);
     state.ckr = nextCk;
     state.skipped.set(`${hex(state.dhr)}:${state.nr}`, mk);
+    // Oudste eerst weg: een aanvaller kan de map zo niet laten vollopen.
+    while (state.skipped.size > MAX_SKIPPED_TOTAL) {
+      const oldest = state.skipped.keys().next().value;
+      if (oldest === undefined) break;
+      state.skipped.delete(oldest);
+    }
     state.nr++;
   }
 }

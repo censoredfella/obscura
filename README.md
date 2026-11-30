@@ -67,7 +67,10 @@ tussen netwerken in ieder geval werkt. Voor echte privacy zet je je eigen TURN
   tussen zetten.
 - **Berichten**: ChaCha20-Poly1305 met de header en de X3DH-`associatedData` als
   AEAD-data; de plaintext wordt binair opgevuld, zodat elke blob precies 1024
-  bytes is en de lengte niets verraadt. De relay ziet nooit de afzender.
+  bytes is en de lengte niets verraadt. Wat de relay **wel** ziet: wie inlogt
+  (access key → code) en naar welke code er verstuurd wordt. Dus de gespreks-
+  graaf, tijden en aantallen — nooit de inhoud, nooit de afzender binnen het
+  bericht zelf.
 - **Op het toestel**: één AES-256-GCM-blob (`obscura.vault.v3`) met een sleutel uit **Argon2id** (64 MB, 3 iteraties) over je PIN of wachtwoordzin. Contacten, identiteit en ratchet-sessies staan daarin. Berichten zelf staan alleen in het geheugen en verdwijnen na de ingestelde tijd.
 - **Verifiëren**: per contact een safety number van 60 cijfers, opgebouwd uit beide identiteiten en beide signeersleutels. Je vergelijkt hem via een ander kanaal en markeert het contact daarna als geverifieerd. Verandert de sleutel van de ander, dan vervalt de verificatie automatisch.
 - **Bellen**: WebRTC (DTLS-SRTP) met signalering via de relay. De beller is ondertekend, dus een inkomend gesprek kan niet vervalst worden. Met een eigen TURN gaan gesprekken **relay-only**, zodat de ander je IP-adres niet ziet.
@@ -84,9 +87,13 @@ service worker en het pushabonnement van dit toestel.
 
 ## Wat er (nog) niet is
 
-- **Bijlagen/media**: de oude media-tab was een placeholder en is verwijderd.
-  Spraakberichten werken wel (versleuteld via `/blob`).
+- **Bijlagen/media**: foto's, bestanden en spraakberichten gaan versleuteld via
+  `/blob` en zijn op grootteklassen opgevuld (64 kB t/m 8 MB), zodat de relay de
+  bestandsgrootte niet ziet.
 - **One-time prekey-rotatie**: de bundel wordt één keer gemaakt en hergebruikt.
+  Roteren zonder de QR-uitwisseling te breken vraagt een bundel-ophaalroute
+  (`/pubkey`) met een ondertekende, roterende prekey; dat staat op de lijst in
+  `AUDIT.md` (A6).
 - **Native app**: een PWA kan geen USB-debugging blokkeren, geen "alleen veilig
   opladen" afdwingen en geen gegevens buiten de browserprofiel-map ontoegankelijk
   maken. Dat is OS-werk (GrapheneOS-achtig), geen webapp-werk. Zie `AUDIT.md`.
@@ -103,7 +110,7 @@ tijd opruimen, en dan is de identiteit weg (er is geen herstel).
 ## Status
 
 De crypto-broncode staat weer in `src/crypto` (de bundel was de enige bron), er
-zijn 16 tests en de beveiligingsbevindingen uit `AUDIT.md` zijn voor het grootste
+zijn 23 tests en de beveiligingsbevindingen uit `AUDIT.md` zijn voor het grootste
 deel opgelost. Zie `AUDIT.md` voor wat precies wel en niet is gedaan.
 
 ## License

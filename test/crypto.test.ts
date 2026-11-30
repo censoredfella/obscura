@@ -42,6 +42,29 @@ test("berichtlengte is verborgen: elke blob is precies BUCKET bytes", () => {
   }
 });
 
+test("de skipped-key-map blijft begrensd (geen geheugengroei)", () => {
+  const { alice, bob, bobBundle, a, b } = handshake();
+  void alice;
+  void bob;
+  void bobBundle;
+  let last = null;
+  for (let i = 0; i < 1000; i++) last = C.encrypt(a, `x${i}`);
+  assert.ok(last);
+  // Ontvanger slaat 999 sleutels over.
+  assert.equal(text(C.decrypt(b, last.header, last.ciphertext)), "x999");
+  assert.equal(b.state.skipped.size, 999);
+  // b stuurt terug, a ratchet door en versleutelt een nieuwe keten van 1000.
+  const r = C.encrypt(b, "terug");
+  assert.equal(text(C.decrypt(a, r.header, r.ciphertext)), "terug");
+  let next = null;
+  for (let i = 0; i < 1000; i++) next = C.encrypt(a, `y${i}`);
+  assert.ok(next);
+  assert.equal(text(C.decrypt(b, next.header, next.ciphertext)), "y999");
+  // Zonder bovengrens zou dit ~3000 zijn; nu stopt hij bij de limiet van 2000.
+  assert.ok(b.state.skipped.size <= 2000, `map groeide door: ${b.state.skipped.size}`);
+  assert.ok(b.state.skipped.size > 1500, `map is te ver leeggelopen: ${b.state.skipped.size}`);
+});
+
 test("te lang bericht wordt geweigerd", () => {
   const { a } = handshake();
   assert.throws(() => C.encrypt(a, "x".repeat(2000)), /te lang/);
