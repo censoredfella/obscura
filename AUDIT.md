@@ -155,6 +155,33 @@ Wat in deze ronde is dichtgezet, zonder de werkende app te breken:
   onjuist — de relay kent de access key en de `to`-code. Er staat nu wat hij wél
   ziet (wie-met-wie, tijden, aantallen) en wat niet (inhoud).
 
+## 3c. Native iOS-client (nieuw)
+
+Naast de PWA staat er nu een native client in `ios/`: een Swift-package met het
+protocol en een SwiftUI-app. Waarom dit dichter bij het plafond komt:
+
+- **Geen te raden geheim meer.** De kluissleutel is 32 willekeurige bytes in de
+  Keychain, achter Face ID/toestelcode (`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`),
+  en ongeldig zodra iemand nieuwe biometrie inschrijft. Er is geen PIN, dus ook
+  geen offline brute-force van 10^6 mogelijkheden.
+- **De client is een binary**, geen JavaScript van de relay-origin. Daarmee valt
+  het grootste open gat van de PWA (A: client-JS) weg — mits je de app zelf bouwt
+  en ondertekent, niet via een omweg installeert.
+- **Kluisbestand met `completeFileProtection`** en AES-256-GCM; sessies en
+  berichten leven alleen in het geheugen.
+- **Geen browser-engine** in de aanvalsketen, en camera/microfoon zijn
+  app-rechten in plaats van browserrechten.
+
+Wat er getest is: de kern is op Linux gebouwd en 14 tests zijn groen (handshake,
+ratchet, vaste blobgrootte, gemanipuleerde bundel, AAD-binding, tamper, sessie-
+export, begrensde skipped-map, contactcode). Daarnaast bewijst `npm run interop`
+dat de Swift-kern een bericht van de bestaande web-client ontsleutelt en andersom.
+
+Wat **niet** getest is: de app-laag (SwiftUI, Keychain, camera) is hier alleen
+syntactisch geparseerd — er is geen iOS-SDK in deze omgeving. Bouwen en op een
+echt toestel proberen moet met Xcode op een Mac. Ook ontbreken nog APNs-push
+(web push werkt niet op iOS native), bellen en spraakberichten; zie `ios/README.md`.
+
 ## 4. Wat is getest
 
 - `npm test`: 23 tests groen — handshake, ratchet over 10 berichten, vaste

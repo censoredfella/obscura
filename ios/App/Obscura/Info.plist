@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDisplayName</key>
+	<string>Obscura</string>
+	<key>CFBundleIdentifier</key>
+	<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+	<key>CFBundleName</key>
+	<string>Obscura</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>1.0</string>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>LSRequiresIPhoneOS</key>
+	<true/>
+	<key>UILaunchScreen</key>
+	<dict>
+		<key>UIColorName</key>
+		<string></string>
+	</dict>
+	<key>UISupportedInterfaceOrientations</key>
+	<array>
+		<string>UIInterfaceOrientationPortrait</string>
+	</array>
+	<key>UIUserInterfaceStyle</key>
+	<string>Dark</string>
+	<key>NSFaceIDUsageDescription</key>
+	<string>Obscura gebruikt Face ID om de sleutel van je versleutelde kluis te openen. Zonder je gezicht komt die sleutel niet vrij.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>De camera wordt alleen gebruikt om de QR-code van een contact te scannen.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>Om een foto te kiezen die je versleuteld wilt versturen.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Voor spraakberichten (nog niet in deze versie).</string>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>fetch</string>
+	</array>
+</dict>
+</plist>

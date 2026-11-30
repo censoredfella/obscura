@@ -29,11 +29,28 @@ op het toestel (zonder PIN is er geen herstel).
 | `npm run build:card` | `docs/obscura-qr.png` + `docs/obscura-install.pdf` (toegangskaart met QR) |
 | `npm run embed` | `webfiles.ts` opnieuw genereren uit de bestanden in de repo |
 | `npm run build` | alle drie hierboven |
-| `npm test` | 16 tests (crypto, ratchet, relay, TTL, rate limit) |
+| `npm test` | 23 tests (crypto, ratchet, relay, TTL, rate limit) |
+| `npm run test:ios` | 14 tests van de native iOS-kern (Swift) |
+| `npm run interop` | bewijst dat de iOS-kern en de web-client elkaar begrijpen |
 
 **Belangrijk:** de server serveert de app uit `webfiles.ts`. Na een wijziging aan
 `app.js`, `call.js` of `index.html` dus `npm run embed` (of `npm run build`) en
 opnieuw starten.
+
+## Native iPhone-app
+
+`ios/` bevat een native client (SwiftUI) met dezelfde relay en hetzelfde protocol:
+X3DH + Double Ratchet, 1024-byte blobs, dezelfde `OB2:`-contactcode en dezelfde
+safety numbers. Het verschil met de PWA zit in de opslag van de sleutel: geen
+cijfercode meer, maar een willekeurige kluissleutel in de Keychain achter Face ID
+(`ThisDeviceOnly`, ongeldig bij nieuwe biometrie), en het kluisbestand met
+`completeFileProtection`. De client is een ondertekende binary in plaats van
+JavaScript van de relay.
+
+De cryptokern is hier te testen zonder Mac: `npm run test:ios` (14 tests) en
+`npm run interop` (echte berichten van de web-client naar de Swift-kern en terug).
+Bouwen op een toestel vraagt macOS + Xcode; zie `ios/README.md` voor de stappen en
+voor wat er nog niet is (APNs-push, bellen, spraakberichten).
 
 ## Omgevingsvariabelen
 

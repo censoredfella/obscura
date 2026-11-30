@@ -1,0 +1,34 @@
+# XcodeGen: `brew install xcodegen && cd ios/App && xcodegen generate`
+# Daarna Obscura.xcodeproj openen, team kiezen en op een toestel zetten.
+name: Obscura
+options:
+  bundleIdPrefix: com.obscura
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+
+packages:
+  ObscuraCore:
+    path: ../Core
+
+targets:
+  Obscura:
+    type: application
+    platform: iOS
+    sources:
+      - path: Obscura
+    info:
+      path: Obscura/Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.obscura.app
+        PRODUCT_NAME: Obscura
+        SWIFT_VERSION: "5.9"
+        TARGETED_DEVICE_FAMILY: "1"
+        SUPPORTS_MACCATALYST: false
+        CODE_SIGN_STYLE: Automatic
+        ENABLE_USER_SCRIPT_SANDBOXING: false
+        IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+    dependencies:
+      - package: ObscuraCore
+        product: ObscuraCore

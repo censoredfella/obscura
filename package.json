@@ -14,7 +14,9 @@
     "build:qr": "node scripts/build-qr.mjs",
     "build:card": "node scripts/build-card.mjs",
     "embed": "tsx scripts/embed.ts",
-    "test": "tsx --test test/*.test.ts"
+    "test": "tsx --test test/*.test.ts",
+    "interop": "tsx scripts/interop.ts",
+    "test:ios": "swift test --package-path ios/Core"
   },
   "dependencies": {
     "jsqr": "^1.4.0",
