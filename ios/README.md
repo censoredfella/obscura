@@ -20,7 +20,7 @@ ios/
 
 | | PWA | deze app |
 | --- | --- | --- |
-| Kluissleutel | afgeleid uit je PIN (Argon2id) | 32 willekeurige bytes in de Keychain, ThisDeviceOnly, achter Face ID |
+| Kluissleutel | afgeleid uit je PIN (Argon2id) | 32 willekeurige bytes, ingepakt door een Secure Enclave-sleutel |
 | Te raden geheim | ja (6 cijfers of wachtwoordzin) | nee |
 | Code van de client | JavaScript van de relay | ondertekende binary |
 | Opslag op schijf | localStorage | bestand met `completeFileProtection`, AES-GCM |
@@ -78,9 +78,19 @@ weer leest. Slaagt die, dan kunnen een iPhone en de PWA elkaar begrijpen.
 
 ## Beveiligingskeuzes in de app
 
-- De kluissleutel wordt alleen gelezen met `kSecAttrAccessControl` +
-  `.userPresence`: biometrie of toestelcode, en `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`.
-  Niet gesynchroniseerd, niet in een back-up.
+- De kluissleutel staat niet los in de Keychain. Hij wordt ingepakt door een
+  P-256-sleutel die in de Secure Enclave is gemaakt, met `biometryCurrentSet`
+  en `WhenUnlockedThisDeviceOnly`: niet te exporteren, niet in het geheugen van
+  de app, alleen te gebruiken na Face ID of Touch ID. Nieuwe biometrie
+  inschrijven maakt de sleutel ongeldig — de kluis is dan weg.
+- In de Keychain staat alleen de envelop, `WhenUnlockedThisDeviceOnly`, niet
+  gesynchroniseerd en niet in een back-up. Zonder Secure Enclave-sleutel en
+  zonder jouw gezicht is dat een paar willekeurige bytes.
+- De oude versie zette de sleutel nog los in de Keychain; die wordt bij de
+  eerste start één keer ingepakt en daarna verwijderd.
+- GrapheneOS-niveau is dit niet en wordt het niet: de Secure Enclave is van
+  Apple en een app kan de hardware, het geheugen en de netwerkregels van iOS
+  niet overnemen.
 - Het kluisbestand is AES-256-GCM en heeft `.completeFileProtection`.
 - Bij naar de achtergrond gaan roept de app `lock()` aan via de scene-fase (zie
   `RootView`); de sleutel en alle sessies verdwijnen dan uit het geheugen.
