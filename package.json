@@ -16,7 +16,10 @@
     "embed": "tsx scripts/embed.ts",
     "test": "tsx --test test/*.test.ts",
     "interop": "tsx scripts/interop.ts",
-    "test:ios": "swift test --package-path ios/Core"
+    "interop:android": "tsx scripts/interop-android.ts",
+    "test:ios": "swift test --package-path ios/Core",
+    "test:android": "bash scripts/android-check.sh",
+    "check:android-app": "bash scripts/android-app-check.sh"
   },
   "dependencies": {
     "jsqr": "^1.4.0",

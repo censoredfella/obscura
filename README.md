@@ -31,6 +31,8 @@ op het toestel (zonder PIN is er geen herstel).
 | `npm run build` | alle drie hierboven |
 | `npm test` | 23 tests (crypto, ratchet, relay, TTL, rate limit) |
 | `npm run test:ios` | 14 tests van de native iOS-kern (Swift) |
+| `npm run test:android` | 15 tests van de Kotlin-kern + interop met de web-client |
+| `npm run check:android-app` | de complete Android-app compileren (kern + Compose/CameraX) zonder SDK |
 | `npm run interop` | bewijst dat de iOS-kern en de web-client elkaar begrijpen |
 
 **Belangrijk:** de server serveert de app uit `webfiles.ts`. Na een wijziging aan
@@ -51,6 +53,30 @@ De cryptokern is hier te testen zonder Mac: `npm run test:ios` (14 tests) en
 `npm run interop` (echte berichten van de web-client naar de Swift-kern en terug).
 Bouwen op een toestel vraagt macOS + Xcode; zie `ios/README.md` voor de stappen en
 voor wat er nog niet is (APNs-push, bellen, spraakberichten).
+
+## Native Android-app (GrapheneOS)
+
+`android/` is de Kotlin-client voor Android — en daarmee de enige route die op
+GrapheneOS past, want GrapheneOS *is* Android. Dezelfde relay, hetzelfde protocol
+(X3DH + Double Ratchet, 1024-byte blobs, `OB2:`-codes, dezelfde safety numbers).
+
+Wat de app anders doet dan de PWA: de kluissleutel is een random DEK die verpakt
+zit in een AES-256-GCM-sleutel in de Android Keystore, alleen te gebruiken na je
+vingerafdruk of gezicht, met StrongBox als het toestel dat heeft. Geen PIN, geen
+wachtwoordzin, niets om af te dwingen. `allowBackup=false`, geen schermafdruk in
+de recente-apps-lijst, en bij naar de achtergrond gaan verdwijnen sleutel en
+sessies uit het geheugen.
+
+Bewust géén Play Services: biometrie via de platform-API, QR scannen met CameraX
++ ZXing. Op GrapheneOS werkt dat zonder Google-diensten, en er is geen Play
+Integrity of SafetyNet die je aan een Google-account koppelt.
+
+De kern is hier te testen zonder Android SDK: `npm run test:android` (15 tests +
+interop: web → Kotlin → web, inclusief een controle dat de safety number identiek
+is aan die van de web-client). `npm run check:android-app` compileert bovendien
+de complete app-laag tegen de echte Android- en Compose-bibliotheken. Een APK
+bouwen vraagt Android Studio of de SDK; zie `android/README.md` voor dat proces,
+en voor wat er nog niet is (push zonder Google, bellen, spraakopname).
 
 ## Omgevingsvariabelen
 

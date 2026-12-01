@@ -209,7 +209,10 @@ public enum SafetyNumber {
         let keys = [Bytes.base64(localSigPub), Bytes.base64(peerSigPub)].sorted().joined(separator: "|")
         let input = Data("obscura-safety-v1|\(ids)|\(keys)".utf8)
         let digest = SHA256.hash(data: input)
-        let digits = digest.map { String($0 % 10) }.joined().prefix(60)
+        // De web-client rekent per hex-cijfer (64 nibbles), niet per byte. Zonder
+        // deze regel geeft iOS een ander nummer dan de PWA.
+        let hex = digest.map { String(format: "%02x", $0) }.joined()
+        let digits = hex.map { String(Int(String($0), radix: 16)! % 10) }.joined().prefix(60)
         var out = ""
         for (index, character) in digits.enumerated() {
             if index > 0 && index % 5 == 0 { out.append(" ") }

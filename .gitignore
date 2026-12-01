@@ -6,3 +6,9 @@ node_modules/
 .render/
 .build/
 .swiftpm/
+.gradle/
+android/build/
+android/*/build/
+android/local.properties
+*.jks
+*.keystore
